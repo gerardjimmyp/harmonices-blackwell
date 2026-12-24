@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <mutex>
 #include <thread>
@@ -27,7 +28,8 @@ class PipeWireSynthesizer {
 
   void start() {
     if (running_.load()) return;
-    pipe_ = popen("pw-cat --playback --rate 48000 --channels 2 --format f32 --latency 40ms 2>/dev/null", "w");
+    std::signal(SIGPIPE, SIG_IGN);
+    pipe_ = popen("pw-cat --playback --raw --rate 48000 --channels 2 --format f32 --latency 40ms - 2>/dev/null", "w");
     if (!pipe_) return;
     running_.store(true);
     worker_ = std::thread([this]() { audioLoop(); });
@@ -147,9 +149,13 @@ class PipeWireSynthesizer {
 
       if (pipe_) {
         size_t written = std::fwrite(buf.data(), sizeof(float) * 2, kChunkFrames, pipe_);
-        if (written == 0) break;
+        if (written == 0) {
+          running_.store(false);
+          break;
+        }
         std::fflush(pipe_);
       }
     }
   }
 };
+
