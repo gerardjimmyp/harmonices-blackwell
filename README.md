@@ -43,3 +43,4 @@ make benchmark
 | **`M`** | Mute / Unmute 48 kHz Stereo PipeWire Keplerian Synthesizer |
 | **`B`** / **`G`** / **`H`** / **`A`** | Toggle HDR Bloom / 3D Spacetime Funnel / Silicon HUD / Auto-Spin |
 | **`Space`** / **`Esc`** | Pause Simulation / Quit |
+

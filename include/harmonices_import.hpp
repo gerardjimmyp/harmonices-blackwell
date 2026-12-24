@@ -31,6 +31,11 @@ struct MassiveBody {
   double lastPluckTime = -10.0;
   float pulseGlow = 0.0f;
   std::deque<Vec3f> trail = {};
+  bool isBlackHole = false;
+  bool isPulsar = false;
+  bool isRogue = false;
+  float kerrSpin = 0.92f;
+  Vec3f spinAxis = {0.0f, 0.16f, 0.987f};
 };
 
 struct BlackwellPreset {
@@ -44,6 +49,10 @@ struct BlackwellPreset {
   float diskOuterR = 430.0f;
   float diskThickness = 14.0f;
   bool counterRotateOuterDisk = false;
+  bool dualGalaxyCollision = false;
+  bool kerrShowcase = false;
+  float selfGravityStrength = 1.0f;
+  float sphPressureStrength = 1.0f;
   std::vector<MassiveBody> bodies;
 };
 
@@ -161,7 +170,77 @@ inline void stepYoshida4_3D(std::vector<MassiveBody>& bodies, double h, double G
 inline std::vector<BlackwellPreset> buildBlackwellPresets() {
   std::vector<BlackwellPreset> out;
 
-  // 1. TRAPPIST-1 Protoplanetary Disk (7 resonant worlds carving real gravitational Lindblad gaps!)
+  // 1. Gargantua Kerr Spinning Black Hole + Relativistic Plasma Torus (Full GR Geodesic Ray-Tracer!)
+  {
+    BlackwellPreset p;
+    p.id = "gargantua_kerr";
+    p.title = "Gargantua Kerr Black Hole";
+    p.subtitle = "Spinning a=0.94 Black Hole Geodesic Ray-Tracer + Self-Gravitating Plasma";
+    p.softening = 2.6;
+    p.timeScale = 1.0;
+    p.diskInnerR = 148.0f;
+    p.diskOuterR = 440.0f;
+    p.diskThickness = 8.5f;
+    p.kerrShowcase = true;
+    p.selfGravityStrength = 0.85f;
+    p.sphPressureStrength = 1.0f;
+
+    MassiveBody bh{"Gargantua Singularity", 0, 32000.0, 29.0f, 0, 0, 0, 0, 0, 0, 0, -12};
+    bh.isBlackHole = true;
+    bh.kerrSpin = 0.94f;
+    bh.spinAxis = {0.0f, 0.12f, 0.993f};
+    p.bodies.push_back(bh);
+
+    auto pulsar = makeOrbiter("Miller Relativistic Pulsar", 0, 520.0, 6.2f, 172.0, 0.6, 32000.0, 2, 7, 0.18, 0.4, 0.96);
+    pulsar.isPulsar = true;
+    p.bodies.push_back(pulsar);
+
+    p.bodies.push_back(makeOrbiter("Mann Tidal Giant", 1, 460.0, 9.6f, 256.0, -1.7, 32520.0, 1, 0, -0.20, 2.1));
+    p.bodies.push_back(makeOrbiter("Edmunds Outer World", 2, 180.0, 7.2f, 355.0, 2.3, 32980.0, 5, -5, 0.15, 4.0));
+    zeroBarycenter3D(p.bodies);
+    out.push_back(p);
+  }
+
+  // 2. Milky Way x Andromeda 1-Million-Star Self-Gravitating Galaxy Merger & Gas Shockwaves!
+  {
+    BlackwellPreset p;
+    p.id = "milkyway_andromeda";
+    p.title = "Milky Way x Andromeda Merger";
+    p.subtitle = "Two 524K-Star Self-Gravitating Spiral Galaxies + Supersonic Shock Fronts";
+    p.softening = 3.6;
+    p.timeScale = 0.95;
+    p.diskInnerR = 46.0f;
+    p.diskOuterR = 265.0f;
+    p.diskThickness = 9.5f;
+    p.dualGalaxyCollision = true;
+    p.selfGravityStrength = 1.35f;
+    p.sphPressureStrength = 1.15f;
+
+    // Galaxy A Core (Sagittarius A* SMBH) and Galaxy B Core (Andromeda M31* SMBH) on prograde tidal inspiral!
+    MassiveBody sgrA{"Sagittarius A* SMBH", 0, 14500.0, 15.0f, -215.0, -95.0, 28.0, 5.2, 13.5, -1.4, 0, -12};
+    sgrA.isBlackHole = true;
+    sgrA.kerrSpin = 0.88f;
+    sgrA.spinAxis = {0.18f, -0.28f, 0.94f};
+
+    MassiveBody m31{"Andromeda M31* SMBH", 0, 16500.0, 16.0f, 215.0, 95.0, -28.0, -4.6, -12.0, 1.2, 2, -7};
+    m31.isBlackHole = true;
+    m31.kerrSpin = 0.91f;
+    m31.spinAxis = {-0.24f, 0.22f, 0.94f};
+
+    p.bodies.push_back(sgrA);
+    p.bodies.push_back(m31);
+
+    // Companion globular cluster / dwarf galaxy cores
+    MassiveBody lmc{"LMC Cluster Core", 1, 520.0, 7.6f, -310.0, 62.0, 52.0, 14.5, 18.0, -2.0, 4, 4};
+    MassiveBody m32{"M32 Satellite Core", 1, 560.0, 7.8f, 305.0, -68.0, -46.0, -14.0, -17.5, 2.2, 1, 2};
+    p.bodies.push_back(lmc);
+    p.bodies.push_back(m32);
+
+    zeroBarycenter3D(p.bodies);
+    out.push_back(p);
+  }
+
+  // 3. TRAPPIST-1 Protoplanetary Disk (7 resonant worlds carving real gravitational Lindblad gaps!)
   {
     BlackwellPreset p;
     p.id = "trappist_disk";
@@ -211,7 +290,11 @@ inline std::vector<BlackwellPreset> buildBlackwellPresets() {
     double omega = std::sqrt(tot / (sep * sep * sep));
 
     MassiveBody s1{"Gargantua A", 0, m1, 16.5f, -r1, 0, 6.0, 0, -r1 * omega, 1.2, 0, -12};
+    s1.isBlackHole = true;
+    s1.kerrSpin = 0.90f;
     MassiveBody s2{"Gargantua B", 0, m2, 14.0f, r2, 0, -6.0, 0, r2 * omega, -1.5, 3, -7};
+    s2.isBlackHole = true;
+    s2.kerrSpin = 0.86f;
     p.bodies.push_back(s1);
     p.bodies.push_back(s2);
     p.bodies.push_back(makeOrbiter("Helios Circumbinary I", 1, 210.0, 9.6f, 168.0, 0.7, tot, 2, 0, 0.28, 0.6));

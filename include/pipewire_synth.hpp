@@ -15,6 +15,7 @@ class PipeWireSynthesizer {
   struct Voice {
     bool active = false;
     float freq = 220.0f;
+    float freqGlidePerSample = 0.0f;
     float phase1 = 0.0f;
     float phase2 = 0.0f;
     float phase3 = 0.0f;
@@ -66,6 +67,7 @@ class PipeWireSynthesizer {
     Voice& v = voices_[slot];
     v.active = true;
     v.freq = freqHz;
+    v.freqGlidePerSample = 0.0f;
     v.phase1 = 0.0f;
     v.phase2 = 0.0f;
     v.phase3 = 0.0f;
@@ -74,6 +76,24 @@ class PipeWireSynthesizer {
     float p = std::max(-0.75f, std::min(0.75f, pan));
     v.panL = std::sqrt(0.5f * (1.0f - p));
     v.panR = std::sqrt(0.5f * (1.0f + p));
+  }
+
+  // LIGO-inspired gravitational-wave inspiral chirp when launching a Rogue Black Hole / Pulsar!
+  void triggerGravitationalChirp(float pan, bool heavyBlackHole = true) {
+    if (muted_.load() || !running_.load()) return;
+    triggerGlideVoice(heavyBlackHole ? 52.0f : 140.0f, heavyBlackHole ? 0.0038f : 0.0085f,
+                      0.30f, 0.999935f, pan);
+    triggerGlideVoice(heavyBlackHole ? 78.0f : 210.0f, heavyBlackHole ? 0.0052f : 0.0110f,
+                      0.18f, 0.999930f, -pan * 0.5f);
+  }
+
+  // Cataclysmic Type-II Supernova sub-bass shock rumble + harmonic crystalline cluster!
+  void triggerSupernovaBoom(float pan) {
+    if (muted_.load() || !running_.load()) return;
+    triggerGlideVoice(64.0f, -0.00045f, 0.36f, 0.999968f, pan * 0.4f);
+    triggerGlideVoice(44.0f, -0.00020f, 0.34f, 0.999972f, 0.0f);
+    triggerGlideVoice(293.66f, 0.0008f, 0.16f, 0.999950f, pan);
+    triggerGlideVoice(440.0f, -0.0012f, 0.14f, 0.999945f, -pan);
   }
 
  private:
@@ -87,6 +107,26 @@ class PipeWireSynthesizer {
   std::mutex mtx_;
   Voice voices_[kMaxVoices]{};
   std::thread worker_;
+
+  void triggerGlideVoice(float startFreq, float glidePerSample, float amp, float decay, float pan) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    int slot = 0;
+    float minEnv = 999.0f;
+    for (int i = 0; i < kMaxVoices; ++i) {
+      if (!voices_[i].active) { slot = i; break; }
+      if (voices_[i].env < minEnv) { minEnv = voices_[i].env; slot = i; }
+    }
+    Voice& v = voices_[slot];
+    v.active = true;
+    v.freq = startFreq;
+    v.freqGlidePerSample = glidePerSample;
+    v.phase1 = v.phase2 = v.phase3 = 0.0f;
+    v.env = amp;
+    v.decayPerSample = decay;
+    float p = std::max(-0.75f, std::min(0.75f, pan));
+    v.panL = std::sqrt(0.5f * (1.0f - p));
+    v.panR = std::sqrt(0.5f * (1.0f + p));
+  }
 
   void audioLoop() {
     std::vector<float> buf(kChunkFrames * 2, 0.0f);
@@ -117,6 +157,7 @@ class PipeWireSynthesizer {
             for (int i = 0; i < kMaxVoices; ++i) {
               Voice& v = voices_[i];
               if (!v.active) continue;
+              v.freq = std::max(28.0f, std::min(2400.0f, v.freq + v.freqGlidePerSample));
               v.phase1 += twoPi * v.freq / kSampleRate;
               v.phase2 += twoPi * (v.freq * 2.0f) / kSampleRate;
               v.phase3 += twoPi * (v.freq * 3.99f) / kSampleRate;
