@@ -27,7 +27,12 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+#ifndef GL_RGBA8
+#define GL_RGBA8 0x8058
+#endif
 
 // Force NVIDIA Optimus & AMD PowerXpress on Windows laptops to bind directly to the discrete GPU!
 extern "C" {
@@ -1009,3 +1014,4 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
   DestroyWindow(hwnd);
   return 0;
 }
+

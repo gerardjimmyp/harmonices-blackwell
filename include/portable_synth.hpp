@@ -263,3 +263,4 @@ class PortableSynthesizer {
     v.panR = std::sqrt(0.5f * (1.0f + p));
   }
 };
+

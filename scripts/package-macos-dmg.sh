@@ -67,3 +67,4 @@ echo "  Built Apple Silicon (M1-M5) Redistributable DMG: ${DMG_OUT}"
 echo "  First-launch note for recipients without Apple Notarization:"
 echo "    Right-click 'BlackwellCosmos.app' -> Open (or run: xattr -cr /Applications/BlackwellCosmos.app)"
 echo "================================================================================"
+

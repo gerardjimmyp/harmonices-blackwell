@@ -394,7 +394,9 @@ int main(int argc, char** argv) {
       auto mkTex = [&](MTLPixelFormat fmt, int tw, int th, MTLTextureUsage usage) {
         MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:tw height:th mipmapped:NO];
         td.usage = usage;
-        td.storageMode = (fmt == MTLPixelFormatRGBA8Unorm) ? MTLStorageModeShared : MTLStorageModePrivate;
+        if (fmt != MTLPixelFormatRGBA8Unorm) {
+          td.storageMode = MTLStorageModePrivate;
+        }
         return [device newTextureWithDescriptor:td];
       };
       MTLTextureUsage rtSample = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
@@ -1186,3 +1188,4 @@ int main(int argc, char** argv) {
   }
   return 0;
 }
+
