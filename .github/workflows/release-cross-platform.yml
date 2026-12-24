@@ -1,0 +1,68 @@
+name: Build Cross-Platform Releases (macOS Apple Silicon M5, Windows x64, Linux x64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  macos-apple-silicon:
+    name: macOS Apple Silicon (M1-M5 arm64 Metal 3 DMG)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Apple Metal 3 .app & .dmg
+        run: bash scripts/package-macos-dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlackwellCosmos-macOS-AppleSilicon-arm64-DMG
+          path: dist/*.dmg
+
+  windows-x64:
+    name: Windows 10/11 (x64 OpenGL 4.6 EXE)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build with CMake (MSVC x64)
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release
+          mkdir dist
+          copy build\Release\BlackwellCosmos.exe dist\BlackwellCosmos.exe
+          copy README.md dist\README.md
+          Compress-Archive -Path dist\* -DestinationPath BlackwellCosmos-v2.0.0-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlackwellCosmos-Windows-x64-ZIP
+          path: BlackwellCosmos-v2.0.0-Windows-x64.zip
+
+  linux-x64:
+    name: Linux (x86_64 OpenGL 4.6 + CUDA PTX Tarball)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install X11 Header
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev
+      - name: Package Portable Linux Bundle
+        run: bash scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlackwellCosmos-Linux-x86_64-Bundle
+          path: dist/*.tar.gz
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos-apple-silicon, windows-x64, linux-x64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish GitHub Release Assets (.dmg, .zip, .tar.gz)
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*

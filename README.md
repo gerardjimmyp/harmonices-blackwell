@@ -1,46 +1,53 @@
-# BLACKWELL COSMOS — Native C++20 NVIDIA RTX 5070 1M-Particle GPU Observatory
+# BLACKWELL COSMOS v2.0
 
-A zero-browser, bare-metal **C++20 + NVIDIA CUDA 13.0 Driver API (PTX JIT) + OpenGL 4.6 Compute Shader + NVML + PipeWire** celestial observatory built specifically to push your **NVIDIA GeForce RTX 5070 Laptop GPU (8 GB GDDR7, Blackwell `sm_120`)** to its true hardware limit.
+**Cross-Platform Bare-Metal GPU Astrophysics Sandbox** (Apple Silicon **M1–M5 Metal 3**, **NVIDIA RTX 5070 Blackwell CUDA 13.0 / OpenGL 4.6**, and **Windows x64**), plus a zero-install WebGPU Compute edition live at **[https://harmonices.app](https://harmonices.app)** (*3D WebGPU* view).
 
-## Why This Unlocks Your RTX 5070 Blackwell
+## Four Combined GPU Compute & Relativistic Rendering Pillars
 
-- **Automatic Direct NVIDIA PRIME Offload (`__NV_PRIME_RENDER_OFFLOAD=1`)**: The binary self-bootstraps directly onto your RTX 5070 (`libnvidia-glcore.so.580.196.07` & `libcuda.so.1`) on startup—zero browser sandbox, zero Chrome flags, and zero Optimus PCIe frame readback.
-- **Up to `1,048,576` (`1.05 Million`) Live 3D Gravitating Particles in GDDR7 VRAM**: A native GLSL 4.60 Compute Shader (`local_size_x = 256`) evolves over **1 million** 3D relativistic protoplanetary/accretion particles entirely inside GDDR7 SSBOs alongside 8-substep 4th-order Symplectic Yoshida massive stars, black holes, gas giants, and shepherd moons, colored by live relativistic Doppler blue/redshift.
-- **Bare-Metal CUDA 13.0 PTX Silicon Benchmark (`--benchmark`)**: Compiles PTX kernels directly to native Blackwell `sm_120` SASS via `libnvidia-ptxjitcompiler.so.1` to benchmark **2,097,152 accretion particles × 64 attractors** and **32,768 × 32,768 all-pairs $O(N^2)$ 3D gravity** (`> 1 Billion` pairwise 3D force evaluations/step), reporting real **FP32 TFLOP/s** and **NVML Silicon Telemetry** (`SM Clock MHz`, `Watts`, `°C`, `VRAM`).
-- **Live NVML Silicon HUD & Native 48 kHz PipeWire Audio**: Queries `libnvidia-ml.so.1` live for GPU load, wattage, temperature, SM clock, and GDDR7 usage while streaming 48 kHz stereo float32 Keplerian Just-Intonation chimes directly to Linux PipeWire (`pw-cat`).
-- **100% HARMONICES `?u=` & `.json` Import**: Load any universe created on `https://harmonices.app` directly into a 1-million-particle native GPU simulation!
+1. **General Relativistic Kerr Spinning Black Hole Geodesic Ray-Tracer (`KERR:ULTRA`):**
+   54-step per-pixel curved-photon null-geodesic integration around up to 8 simultaneous moving Kerr black holes ($a/M \le 0.96$), rendering the asymmetric D-shaped Event Horizon shadow, $r = 1.5 R_s$ photon sphere, Lense-Thirring frame-dragging, $D^3$ Doppler beaming, *Interstellar* over/under lensed accretion arches, and **relativistic bipolar synchrotron polar jets**.
+2. **1,048,576-Particle 3D Multigrid Poisson Self-Gravity (`SELF-GRAV:ON`):**
+   `128³ → 64³ → 32³ → 16³` 3D mass pyramid with shared-memory exact open-boundary $1/r$ Green's function on `16³` + Multigrid V-cycle Jacobi Poisson relaxation—powering true **Milky Way × Andromeda** 1-million-star spiral galaxy collisions and mergers (`~140 MB` total GPU memory footprint).
+3. **3D Compressible Gas Hydrodynamics & Supersonic Shockwaves (`GAS SHOCK:ON`):**
+   Polytropic $\gamma = 5/3$ gas pressure + Von Neumann–Richtmyer supersonic shock heating ($\nabla \cdot \vec{u} < 0$), igniting colliding galaxy gas arms and bow shocks into **10,000,000 K cyan-violet plasma**.
+4. **Interactive Sandbox Weapons & 48 kHz Polyphonic Audio:**
+   Click-and-drag in 3D space (with live 52-step curved trajectory preview) to sling **Rogue Spinning Kerr Black Holes** or **Magnetar Pulsars**, or detonate **Sedov-Taylor Type-II Supernovae**, paired with 48 kHz stereo Keplerian modal chimes, gravitational-wave chirps, and shock booms (CoreAudio on macOS, WinMM on Windows, PipeWire on Linux).
 
-## Quick Start
+---
 
+## Packaging & Running Across macOS (M1–M5), Windows, and Linux
+
+### 1. macOS Apple Silicon (M1 / M2 / M3 / M4 / M5 — Native Metal 3 `.dmg`)
+Requires only standard Xcode Command Line Tools (`xcode-select --install`), zero third-party libraries:
 ```bash
-cd /home/gerard-paraison/Projects/harmonices-blackwell
-make
+bash scripts/package-macos-dmg.sh
+open dist/BlackwellCosmos.app
+# Redistributable installer generated at:
+#   dist/BlackwellCosmos-v2.0.0-macOS-AppleSilicon-arm64.dmg
+```
+*(When sharing an unsigned `.dmg` with another Mac user, have them **Right-Click → Open** on first launch, or run `xattr -cr /Applications/BlackwellCosmos.app`.)*
 
-# 1. Launch the interactive native RTX 5070 window (524K particles; press '4' for 1,048,576!)
-./bin/blackwell-cosmos
+### 2. Linux (`x86_64` — NVIDIA RTX / AMD / Intel)
+```bash
+# Quick local build & launch:
+make && ./bin/blackwell-cosmos
 
-# 2. Launch directly with 1,048,576 live GDDR7 particles
-make million
+# Bare-metal NVIDIA CUDA 13.0 PTX silicon benchmark:
+./bin/blackwell-cosmos --benchmark
 
-# 3. Run the bare-metal CUDA 13.0 PTX Silicon Benchmark (TFLOP/s & Billion pairs/sec)
-make benchmark
-
-# 4. Import any https://harmonices.app/?u=... share link or .json file
-./bin/blackwell-cosmos --import 'https://harmonices.app/?u=...'
-
-# 5. Record a 60 FPS hardware NVENC MP4 cinema clip
-./bin/blackwell-cosmos --particles 1048576 --record blackwell-1m.mp4 --seconds 10
+# Build redistributable portable Linux bundle (dist/BlackwellCosmos-v2.0.0-Linux-x86_64.tar.gz):
+bash scripts/package-linux.sh
 ```
 
-## Interactive Controls
+### 3. Windows 10 / 11 (`x64` — Native Win32 + OpenGL 4.6 `.exe`)
+```powershell
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+.\build\Release\BlackwellCosmos.exe
+```
 
-| Key / Mouse | Action |
-| --- | --- |
-| **Left-Drag** / **Scroll Wheel** | 360° 3D Orbit Camera / Zoom (`140` – `2,800` units) |
-| **`1` / `2` / `3` / `4`** | Scale live GDDR7 GPU particles: **`131K` / `262K` / `524K` / `1,048,576`** |
-| **`P`** / **`R`** | Cycle Astrophysical Presets (`TRAPPIST-1 Disk`, `Gargantua Binary`, `Hyperion Rings`, `Orpheus Spiral`, `Figure-8 Storm`) / Reset |
-| **`V`** | Toggle VSync (`Uncapped 200–500+ FPS` vs `Display Sync`) |
-| **`M`** | Mute / Unmute 48 kHz Stereo PipeWire Keplerian Synthesizer |
-| **`B`** / **`G`** / **`H`** / **`A`** | Toggle HDR Bloom / 3D Spacetime Funnel / Silicon HUD / Auto-Spin |
-| **`Space`** / **`Esc`** | Pause Simulation / Quit |
-
+### 4. Automated Multi-OS Releases (GitHub Actions)
+Push this repository to GitHub and push a version tag (e.g. `git tag v2.0.0 && git push --tags`) or trigger **Actions → Build Cross-Platform Releases** (`.github/workflows/release-cross-platform.yml`) to automatically compile and attach:
+* `BlackwellCosmos-v2.0.0-macOS-AppleSilicon-arm64.dmg`
+* `BlackwellCosmos-v2.0.0-Windows-x64.zip`
+* `BlackwellCosmos-v2.0.0-Linux-x86_64.tar.gz`
