@@ -9,7 +9,7 @@ on:
 jobs:
   macos-apple-silicon:
     name: macOS Apple Silicon (M1-M5 arm64 Metal 3 DMG)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Build Apple Metal 3 .app & .dmg
