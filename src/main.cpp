@@ -9,6 +9,7 @@
 #include "harmonices_import.hpp"
 #include "pipewire_synth.hpp"
 
+#include <X11/cursorfont.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -274,11 +275,16 @@ int main(int argc, char** argv) {
   XSetWindowAttributes swa{};
   swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen), vi->visual, AllocNone);
   swa.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask |
-                   PointerMotionMask | StructureNotifyMask;
+                   PointerMotionMask | LeaveWindowMask | StructureNotifyMask;
 
   Window win = XCreateWindow(
       dpy, RootWindow(dpy, vi->screen), 40, 40, winW, winH, 0, vi->depth, InputOutput,
       vi->visual, CWColormap | CWEventMask, &swa);
+
+  Cursor arrowCursor = XCreateFontCursor(dpy, XC_left_ptr);
+  Cursor handCursor = XCreateFontCursor(dpy, XC_hand2);
+  bool handCursorActive = false;
+  XDefineCursor(dpy, win, arrowCursor);
 
   Atom wmDelete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
   XSetWMProtocols(dpy, win, &wmDelete, 1);
@@ -402,14 +408,17 @@ int main(int argc, char** argv) {
     gl.glVertexAttribDivisor(loc, 1);
   }
 
-  // HUD Texture
-  BitmapHudBuffer hud(696, 168);
+  // Full-Window Interactive Studio UI Overlay Texture
+  BitmapHudBuffer hud(winW, winH);
   GLuint hudTex = 0;
   gl.glGenTextures(1, &hudTex);
   gl.glBindTexture(GL_TEXTURE_2D_V, hudTex);
   gl.glTexImage2D(GL_TEXTURE_2D_V, 0, GL_RGBA8_V, hud.width, hud.height, 0, GL_RGBA_V, GL_UNSIGNED_BYTE_V, hud.rgba.data());
   gl.glTexParameteri(GL_TEXTURE_2D_V, GL_TEXTURE_MIN_FILTER_V, GL_NEAREST_V);
   gl.glTexParameteri(GL_TEXTURE_2D_V, GL_TEXTURE_MAG_FILTER_V, GL_NEAREST_V);
+  bool uiDirty = true;
+  int prevTopUploadH = winH;
+  int prevBotUploadY = 0;
 
   // Offscreen RGBA16F HDR & Half-Res Bloom Framebuffers
   GLuint hdrFbo = 0, hdrColorTex = 0, hdrDepthRbo = 0;
@@ -429,6 +438,10 @@ int main(int argc, char** argv) {
     }
     fboW = std::max(64, w);
     fboH = std::max(64, h);
+    hud.resize(fboW, fboH);
+    gl.glBindTexture(GL_TEXTURE_2D_V, hudTex);
+    gl.glTexImage2D(GL_TEXTURE_2D_V, 0, GL_RGBA8_V, hud.width, hud.height, 0, GL_RGBA_V, GL_UNSIGNED_BYTE_V, hud.rgba.data());
+    uiDirty = true;
     int bw = std::max(32, fboW / 2), bh = std::max(32, fboH / 2);
 
     auto makeHdrTex = [&](GLuint& tex, int tw, int th) {
@@ -567,10 +580,11 @@ int main(int argc, char** argv) {
     maxFrames = totalRecordFrames;
   }
 
-  // Camera & interactive state
+  // Camera & interactive studio UI state
   float camYaw = -0.54f;
   float camPitch = 0.56f;
   float camDist = 790.0f;
+  float simSpeedMul = 1.0f;
   bool autoSpin = true;
   bool paused = false;
   bool showGrid = true;
@@ -578,6 +592,32 @@ int main(int argc, char** argv) {
   bool showHud = true;
   bool dragging = false;
   int lastMouseX = 0, lastMouseY = 0;
+  int hoverBtnId = -1;
+  int pressedBtnId = -1;
+
+  enum UiActionId : int {
+    BTN_TOGGLE_HUD = 1,
+    BTN_PLAY_PAUSE = 2,
+    BTN_SPEED_05 = 3,
+    BTN_SPEED_10 = 4,
+    BTN_SPEED_20 = 5,
+    BTN_SPEED_40 = 6,
+    BTN_PART_131K = 10,
+    BTN_PART_262K = 11,
+    BTN_PART_524K = 12,
+    BTN_PART_1M = 13,
+    BTN_AUTO_ORBIT = 20,
+    BTN_ZOOM_IN = 21,
+    BTN_ZOOM_OUT = 22,
+    BTN_SPACETIME = 23,
+    BTN_BLOOM = 24,
+    BTN_AUDIO = 25,
+    BTN_VSYNC = 26,
+    BTN_RESEED = 30,
+    BTN_RECENTER = 31,
+    BTN_QUIT = 32,
+    BTN_PRESET_BASE = 100
+  };
 
   std::vector<float> bodyUpload(kMaxBodies * 8, 0.0f);
   std::vector<float> ribbonData(kMaxRibbons * 12, 0.0f);
@@ -592,6 +632,51 @@ int main(int argc, char** argv) {
   NvmlTelemetrySnapshot nvmlSnap = nvml.sample();
 
   bool running = true;
+
+  auto triggerUiAction = [&](int id) {
+    if (id >= BTN_PRESET_BASE && id < BTN_PRESET_BASE + static_cast<int>(presets.size())) {
+      int targetIdx = id - BTN_PRESET_BASE;
+      if (targetIdx != presetIdx) {
+        presetIdx = targetIdx;
+        seedParticlesForPreset(presets[presetIdx]);
+      }
+      uiDirty = true;
+      return;
+    }
+    switch (id) {
+      case BTN_TOGGLE_HUD: showHud = !showHud; break;
+      case BTN_PLAY_PAUSE: paused = !paused; break;
+      case BTN_SPEED_05: simSpeedMul = 0.5f; break;
+      case BTN_SPEED_10: simSpeedMul = 1.0f; break;
+      case BTN_SPEED_20: simSpeedMul = 2.0f; break;
+      case BTN_SPEED_40: simSpeedMul = 4.0f; break;
+      case BTN_PART_131K: activeParticles = 131072; break;
+      case BTN_PART_262K: activeParticles = 262144; break;
+      case BTN_PART_524K: activeParticles = 524288; break;
+      case BTN_PART_1M: activeParticles = 1048576; break;
+      case BTN_AUTO_ORBIT: autoSpin = !autoSpin; break;
+      case BTN_ZOOM_IN: camDist = std::max(140.0f, camDist * 0.80f); break;
+      case BTN_ZOOM_OUT: camDist = std::min(2800.0f, camDist * 1.25f); break;
+      case BTN_SPACETIME: showGrid = !showGrid; break;
+      case BTN_BLOOM: showBloom = !showBloom; break;
+      case BTN_AUDIO: synth.toggleMute(); break;
+      case BTN_VSYNC:
+        vsyncEnabled = !vsyncEnabled;
+        if (gl.glXSwapIntervalEXT) gl.glXSwapIntervalEXT(dpy, win, vsyncEnabled ? 1 : 0);
+        break;
+      case BTN_RESEED: seedParticlesForPreset(presets[presetIdx]); break;
+      case BTN_RECENTER:
+        camYaw = -0.54f;
+        camPitch = 0.56f;
+        camDist = 790.0f;
+        autoSpin = true;
+        break;
+      case BTN_QUIT: running = false; break;
+      default: break;
+    }
+    uiDirty = true;
+  };
+
   while (running) {
     while (XPending(dpy) > 0) {
       XEvent ev;
@@ -603,52 +688,100 @@ int main(int argc, char** argv) {
           winW = std::max(320, ev.xconfigure.width);
           winH = std::max(240, ev.xconfigure.height);
         }
+      } else if (ev.type == LeaveNotify) {
+        if (hoverBtnId != -1) {
+          hoverBtnId = -1;
+          uiDirty = true;
+        }
+        if (handCursorActive) {
+          XDefineCursor(dpy, win, arrowCursor);
+          handCursorActive = false;
+        }
       } else if (ev.type == ButtonPress) {
         if (ev.xbutton.button == Button1) {
-          dragging = true;
-          lastMouseX = ev.xbutton.x;
-          lastMouseY = ev.xbutton.y;
-          autoSpin = false;
+          int hit = hud.hitTest(ev.xbutton.x, ev.xbutton.y);
+          if (hit >= 0) {
+            pressedBtnId = hit;
+            dragging = false;
+            uiDirty = true;
+          } else {
+            pressedBtnId = -1;
+            dragging = true;
+            lastMouseX = ev.xbutton.x;
+            lastMouseY = ev.xbutton.y;
+            if (autoSpin) {
+              autoSpin = false;
+              uiDirty = true;
+            }
+          }
         } else if (ev.xbutton.button == Button4) {
           camDist = std::max(140.0f, camDist * 0.89f);
         } else if (ev.xbutton.button == Button5) {
           camDist = std::min(2800.0f, camDist * 1.12f);
         }
       } else if (ev.type == ButtonRelease && ev.xbutton.button == Button1) {
+        if (pressedBtnId >= 0) {
+          int releasedHit = hud.hitTest(ev.xbutton.x, ev.xbutton.y);
+          int fireId = (releasedHit == pressedBtnId) ? pressedBtnId : -1;
+          pressedBtnId = -1;
+          uiDirty = true;
+          if (fireId >= 0) triggerUiAction(fireId);
+        }
         dragging = false;
-      } else if (ev.type == MotionNotify && dragging) {
-        int dx = ev.xmotion.x - lastMouseX;
-        int dy = ev.xmotion.y - lastMouseY;
-        lastMouseX = ev.xmotion.x;
-        lastMouseY = ev.xmotion.y;
-        camYaw -= dx * 0.0065f;
-        camPitch = std::clamp(camPitch + dy * 0.0055f, -1.30f, 1.45f);
+      } else if (ev.type == MotionNotify) {
+        if (dragging) {
+          int dx = ev.xmotion.x - lastMouseX;
+          int dy = ev.xmotion.y - lastMouseY;
+          lastMouseX = ev.xmotion.x;
+          lastMouseY = ev.xmotion.y;
+          camYaw -= dx * 0.0065f;
+          camPitch = std::clamp(camPitch + dy * 0.0055f, -1.30f, 1.45f);
+        } else {
+          int newHover = hud.hitTest(ev.xmotion.x, ev.xmotion.y);
+          if (newHover != hoverBtnId) {
+            hoverBtnId = newHover;
+            uiDirty = true;
+          }
+          bool wantHand = (newHover >= 0);
+          if (wantHand != handCursorActive) {
+            XDefineCursor(dpy, win, wantHand ? handCursor : arrowCursor);
+            handCursorActive = wantHand;
+          }
+        }
       } else if (ev.type == KeyPress) {
         KeySym ks = XLookupKeysym(&ev.xkey, 0);
         if (ks == XK_Escape || ks == XK_q || ks == XK_Q) running = false;
-        else if (ks == XK_space) paused = !paused;
-        else if (ks == XK_1) activeParticles = 131072;
-        else if (ks == XK_2) activeParticles = 262144;
-        else if (ks == XK_3) activeParticles = 524288;
-        else if (ks == XK_4) activeParticles = 1048576;
-        else if (ks == XK_p || ks == XK_P) {
+        else if (ks == XK_space) { paused = !paused; uiDirty = true; }
+        else if (ks == XK_1) { activeParticles = 131072; uiDirty = true; }
+        else if (ks == XK_2) { activeParticles = 262144; uiDirty = true; }
+        else if (ks == XK_3) { activeParticles = 524288; uiDirty = true; }
+        else if (ks == XK_4) { activeParticles = 1048576; uiDirty = true; }
+        else if (ks == XK_p || ks == XK_P || ks == XK_n || ks == XK_N) {
           presetIdx = (presetIdx + 1) % static_cast<int>(presets.size());
           seedParticlesForPreset(presets[presetIdx]);
+          uiDirty = true;
         } else if (ks == XK_r || ks == XK_R) {
           seedParticlesForPreset(presets[presetIdx]);
+          uiDirty = true;
         } else if (ks == XK_v || ks == XK_V) {
           vsyncEnabled = !vsyncEnabled;
           if (gl.glXSwapIntervalEXT) gl.glXSwapIntervalEXT(dpy, win, vsyncEnabled ? 1 : 0);
+          uiDirty = true;
         } else if (ks == XK_m || ks == XK_M) {
           synth.toggleMute();
+          uiDirty = true;
         } else if (ks == XK_g || ks == XK_G) {
           showGrid = !showGrid;
+          uiDirty = true;
         } else if (ks == XK_b || ks == XK_B) {
           showBloom = !showBloom;
+          uiDirty = true;
         } else if (ks == XK_h || ks == XK_H) {
           showHud = !showHud;
+          uiDirty = true;
         } else if (ks == XK_a || ks == XK_A) {
           autoSpin = !autoSpin;
+          uiDirty = true;
         }
       }
     }
@@ -664,7 +797,7 @@ int main(int argc, char** argv) {
 
     if (!paused) {
       if (autoSpin) camYaw += rawDt * 0.12f;
-      double simDt = rawDt * 6.0 * curPreset.timeScale;
+      double simDt = rawDt * 6.0 * curPreset.timeScale * simSpeedMul;
       simTime += simDt;
 
       // 8-substep 4th-order 3D Symplectic Yoshida integration for massive bodies
@@ -744,7 +877,7 @@ int main(int argc, char** argv) {
       gl.glUseProgram(progCompute);
       gl.glUniform1i(gl.glGetUniformLocation(progCompute, "uParticleCount"), static_cast<int>(activeParticles));
       gl.glUniform1i(gl.glGetUniformLocation(progCompute, "uBodyCount"), bCount);
-      gl.glUniform1f(gl.glGetUniformLocation(progCompute, "uDt"), static_cast<float>(rawDt * 6.0 * curPreset.timeScale));
+      gl.glUniform1f(gl.glGetUniformLocation(progCompute, "uDt"), static_cast<float>(rawDt * 6.0 * curPreset.timeScale * simSpeedMul));
       gl.glUniform1f(gl.glGetUniformLocation(progCompute, "uSoftening2"), static_cast<float>(curPreset.softening * curPreset.softening + 4.0));
       gl.glUniform3f(gl.glGetUniformLocation(progCompute, "uHubPos"), hubPos.x, hubPos.y, hubPos.z);
 
@@ -899,66 +1032,212 @@ int main(int argc, char** argv) {
     gl.glUniform1f(gl.glGetUniformLocation(progComposite, "uExposure"), 1.08f);
     gl.glDrawArrays(GL_TRIANGLES_V, 0, 3);
 
-    // 5. LIVE NVML BLACKWELL SILICON TELEMETRY HUD OVERLAY
+    // 5. INTERACTIVE NATIVE STUDIO UI & LIVE NVML BLACKWELL SILICON TELEMETRY
     fpsFrames++;
     float fpsElapsed = std::chrono::duration<float>(tNow - tFpsStart).count();
-    if (fpsElapsed >= 0.35f || renderedFrames == 0) {
-      if (fpsElapsed >= 0.35f) {
-        displayFps = fpsFrames / fpsElapsed;
-        displayMs = 1000.0f / std::max(1.0f, displayFps);
-        fpsFrames = 0;
-        tFpsStart = tNow;
-        nvmlSnap = nvml.sample();
-      }
+    if (fpsElapsed >= 0.35f) {
+      displayFps = fpsFrames / fpsElapsed;
+      displayMs = 1000.0f / std::max(1.0f, displayFps);
+      fpsFrames = 0;
+      tFpsStart = tNow;
+      nvmlSnap = nvml.sample();
+      if (showHud) uiDirty = true;
+    }
 
-      hud.clearCard();
-      hud.drawText(18, 16, "BLACKWELL COSMOS - NATIVE GPU OBSERVATORY", 185, 198, 255, 2);
+    if (uiDirty || renderedFrames == 0) {
+      uiDirty = false;
+      hud.beginFrame();
 
-      auto slashPos = gpuRenderer.find('/');
-      std::string cleanGpu = (slashPos != std::string::npos) ? gpuRenderer.substr(0, slashPos) : gpuRenderer;
-      std::string shortGpu = cleanGpu.substr(0, std::min<size_t>(48, cleanGpu.size()));
-      hud.drawText(18, 38, "GPU: " + shortGpu, 93, 218, 158, 2);
+      int topUploadH = 60;
+      int botUploadY = hud.height;
 
-      char line3[128];
-      std::snprintf(line3, sizeof(line3), "FPS: %.0f (%.2f MS) | PARTICLES: %s",
-                    displayFps, displayMs, formatWithCommas(activeParticles).c_str());
-      hud.drawText(18, 60, line3, 255, 212, 102, 2);
-
-      char line4[128];
-      if (nvmlSnap.available) {
-        std::snprintf(line4, sizeof(line4), "NVML: %u%% LOAD | %.1f W | %u C | %u MHZ | %u/%u MIB",
-                      nvmlSnap.gpuUtilPct, nvmlSnap.powerWatts, nvmlSnap.tempC,
-                      nvmlSnap.smClockMHz, nvmlSnap.vramUsedMiB, nvmlSnap.vramTotalMiB);
+      if (!showHud) {
+        hud.addButton(BTN_TOGGLE_HUD, 14, 14, 196, 34, "SHOW CONTROLS",
+                      UiBtnStyle::ActiveGold, hoverBtnId, pressedBtnId, 2);
+        topUploadH = std::min(hud.height, 64);
       } else {
-        std::snprintf(line4, sizeof(line4), "VSYNC: %s | AUDIO: %s",
-                      vsyncEnabled ? "ON" : "UNCAPPED", synth.isMuted() ? "MUTED" : "PIPEWIRE 48KHZ");
+        // --- PANEL 1: TOP-LEFT SILICON TELEMETRY CARD ---
+        const int tlX = 14, tlY = 14, tlW = 556, tlH = 152;
+        hud.drawPanel(tlX, tlY, tlW, tlH, 8);
+        hud.drawText(tlX + 16, tlY + 14, "BLACKWELL COSMOS STUDIO", 192, 206, 255, 2);
+        hud.addButton(BTN_TOGGLE_HUD, tlX + tlW - 120, tlY + 8, 106, 28, "HIDE UI",
+                      UiBtnStyle::Neutral, hoverBtnId, pressedBtnId, 2);
+
+        auto slashPos = gpuRenderer.find('/');
+        std::string cleanGpu = (slashPos != std::string::npos) ? gpuRenderer.substr(0, slashPos) : gpuRenderer;
+        std::string shortGpu = cleanGpu.substr(0, std::min<size_t>(38, cleanGpu.size()));
+        hud.drawText(tlX + 16, tlY + 42, "GPU: " + shortGpu, 93, 224, 164, 2);
+
+        char line3[128];
+        std::snprintf(line3, sizeof(line3), "FPS: %.0f (%.2f MS) | SWARM: %s",
+                      displayFps, displayMs, formatWithCommas(activeParticles).c_str());
+        hud.drawText(tlX + 16, tlY + 64, line3, 255, 214, 104, 2);
+
+        char line4[128];
+        if (nvmlSnap.available) {
+          std::snprintf(line4, sizeof(line4), "NVML: %u%% | %.1fW | %uC | %uMHZ | %uMB",
+                        nvmlSnap.gpuUtilPct, nvmlSnap.powerWatts, nvmlSnap.tempC,
+                        nvmlSnap.smClockMHz, nvmlSnap.vramUsedMiB);
+        } else {
+          std::snprintf(line4, sizeof(line4), "VSYNC: %s | AUDIO: %s",
+                        vsyncEnabled ? "60 HZ" : "MAX FPS", synth.isMuted() ? "MUTED" : "PIPEWIRE 48KHZ");
+        }
+        hud.drawText(tlX + 16, tlY + 86, line4, 158, 206, 255, 2);
+
+        if (nvmlSnap.available) {
+          hud.drawText(tlX + 16, tlY + 111, "SM LOAD", 160, 176, 220, 1);
+          hud.drawProgressBar(tlX + 66, tlY + 110, 176, 10, nvmlSnap.gpuUtilPct / 100.0f, 78, 228, 172);
+          hud.drawText(tlX + 258, tlY + 111, "POWER", 160, 176, 220, 1);
+          hud.drawProgressBar(tlX + 298, tlY + 110, 240, 10, nvmlSnap.powerWatts / 115.0f, 255, 196, 72);
+        }
+
+        hud.drawText(tlX + 16, tlY + 132,
+                     "DRAG EMPTY SPACE TO ORBIT 3D CAMERA  |  SCROLL OR USE ZOOM BUTTONS",
+                     148, 162, 212, 1);
+
+        // --- PANEL 2: TOP-RIGHT CLICKABLE ASTROPHYSICAL WORLD SELECTOR ---
+        const int nPresets = std::min<int>(7, static_cast<int>(presets.size()));
+        const int trW = 508;
+        const int trH = 48 + nPresets * 34 + 44;
+        const int trX = std::max(tlX + tlW + 16, hud.width - trW - 14);
+        const int trY = 14;
+        if (trX + trW <= hud.width) {
+          hud.drawPanel(trX, trY, trW, trH, 8);
+          hud.drawText(trX + 16, trY + 16, "ASTROPHYSICAL WORLDS", 192, 206, 255, 2);
+
+          for (int i = 0; i < nPresets; ++i) {
+            bool isCur = (i == presetIdx);
+            std::string t = presets[i].title;
+            if (t.size() > 33) t = t.substr(0, 33);
+            std::string label = (isCur ? "> " : "  ") + std::to_string(i + 1) + ". " + t;
+            hud.addButton(BTN_PRESET_BASE + i,
+                          trX + 14, trY + 42 + i * 34, trW - 28, 30,
+                          label,
+                          isCur ? UiBtnStyle::ActiveGold : UiBtnStyle::Neutral,
+                          hoverBtnId, pressedBtnId, 2, true);
+          }
+
+          int utilY = trY + 46 + nPresets * 34;
+          hud.addButton(BTN_RESEED, trX + 14, utilY, 234, 32, "RE-SEED DISK",
+                        UiBtnStyle::Neutral, hoverBtnId, pressedBtnId, 2);
+          hud.addButton(BTN_RECENTER, trX + 260, utilY, 234, 32, "CENTER CAMERA",
+                        UiBtnStyle::Neutral, hoverBtnId, pressedBtnId, 2);
+        }
+        topUploadH = std::min(hud.height, std::max(tlY + tlH, trY + trH) + 8);
+
+        // --- PANEL 3: BOTTOM-CENTER INTERACTIVE STUDIO CONTROL DOCK ---
+        const int dockW = std::min(hud.width - 24, 1076);
+        const int dockH = 98;
+        const int dockX = std::max(12, (hud.width - dockW) / 2);
+        const int dockY = std::max(topUploadH + 8, hud.height - dockH - 14);
+        if (dockW >= 780 && dockY + dockH <= hud.height) {
+          hud.drawPanel(dockX, dockY, dockW, dockH, 10);
+
+          // Row 1: Play/Pause + Speed Multipliers + GDDR7 Swarm Particle Tiers
+          const int ry1 = dockY + 12;
+          hud.addButton(BTN_PLAY_PAUSE, dockX + 16, ry1, 128, 34,
+                        paused ? "> RESUME" : "|| PAUSE",
+                        paused ? UiBtnStyle::WarningAmber : UiBtnStyle::ActiveEmerald,
+                        hoverBtnId, pressedBtnId, 2);
+
+          hud.drawText(dockX + 160, ry1 + 10, "SPEED:", 172, 186, 232, 2);
+          struct SpeedOpt { int id; float val; const char* lbl; };
+          static const SpeedOpt kSpeeds[4] = {
+              {BTN_SPEED_05, 0.5f, "0.5X"},
+              {BTN_SPEED_10, 1.0f, "1.0X"},
+              {BTN_SPEED_20, 2.0f, "2.0X"},
+              {BTN_SPEED_40, 4.0f, "4.0X"},
+          };
+          for (int i = 0; i < 4; ++i) {
+            bool act = std::abs(simSpeedMul - kSpeeds[i].val) < 0.05f;
+            hud.addButton(kSpeeds[i].id, dockX + 238 + i * 72, ry1, 66, 34,
+                          kSpeeds[i].lbl,
+                          act ? UiBtnStyle::ActiveGold : UiBtnStyle::Neutral,
+                          hoverBtnId, pressedBtnId, 2);
+          }
+
+          hud.drawText(dockX + 544, ry1 + 10, "PARTICLES:", 172, 186, 232, 2);
+          struct PartOpt { int id; uint32_t count; int w; const char* lbl; };
+          static const PartOpt kParts[4] = {
+              {BTN_PART_131K, 131072, 88, "131K"},
+              {BTN_PART_262K, 262144, 88, "262K"},
+              {BTN_PART_524K, 524288, 88, "524K"},
+              {BTN_PART_1M, 1048576, 102, "1.05M"},
+          };
+          int px = dockX + 672;
+          for (int i = 0; i < 4; ++i) {
+            bool act = (activeParticles == kParts[i].count);
+            hud.addButton(kParts[i].id, px, ry1, kParts[i].w, 34,
+                          kParts[i].lbl,
+                          act ? UiBtnStyle::ActiveGold : UiBtnStyle::Neutral,
+                          hoverBtnId, pressedBtnId, 2);
+            px += kParts[i].w + 6;
+          }
+
+          // Row 2: Camera Orbit, Zoom, Relativistic Optics, PipeWire Audio & VSync
+          const int ry2 = dockY + 52;
+          int rx = dockX + 16;
+          auto nextX = [&](int w) { int cur = rx; rx += w + 8; return cur; };
+
+          hud.addButton(BTN_AUTO_ORBIT, nextX(130), ry2, 130, 34,
+                        autoSpin ? "ORBIT:ON" : "ORBIT:OFF",
+                        autoSpin ? UiBtnStyle::ActiveEmerald : UiBtnStyle::Neutral,
+                        hoverBtnId, pressedBtnId, 2);
+          hud.addButton(BTN_ZOOM_IN, nextX(98), ry2, 98, 34, "ZOOM +",
+                        UiBtnStyle::Neutral, hoverBtnId, pressedBtnId, 2);
+          hud.addButton(BTN_ZOOM_OUT, nextX(98), ry2, 98, 34, "ZOOM -",
+                        UiBtnStyle::Neutral, hoverBtnId, pressedBtnId, 2);
+          hud.addButton(BTN_SPACETIME, nextX(174), ry2, 174, 34,
+                        showGrid ? "SPACETIME:ON" : "SPACETIME:OFF",
+                        showGrid ? UiBtnStyle::ActiveEmerald : UiBtnStyle::Neutral,
+                        hoverBtnId, pressedBtnId, 2);
+          hud.addButton(BTN_BLOOM, nextX(128), ry2, 128, 34,
+                        showBloom ? "BLOOM:ON" : "BLOOM:OFF",
+                        showBloom ? UiBtnStyle::ActiveEmerald : UiBtnStyle::Neutral,
+                        hoverBtnId, pressedBtnId, 2);
+          hud.addButton(BTN_AUDIO, nextX(128), ry2, 128, 34,
+                        synth.isMuted() ? "AUDIO:OFF" : "AUDIO:ON",
+                        synth.isMuted() ? UiBtnStyle::Neutral : UiBtnStyle::ActiveEmerald,
+                        hoverBtnId, pressedBtnId, 2);
+          hud.addButton(BTN_VSYNC, nextX(144), ry2, 144, 34,
+                        vsyncEnabled ? "VSYNC:60HZ" : "VSYNC:MAX",
+                        vsyncEnabled ? UiBtnStyle::Neutral : UiBtnStyle::ActiveGold,
+                        hoverBtnId, pressedBtnId, 2);
+          hud.addButton(BTN_QUIT, nextX(84), ry2, 84, 34, "QUIT",
+                        UiBtnStyle::Danger, hoverBtnId, pressedBtnId, 2);
+
+          botUploadY = std::max(topUploadH, dockY - 4);
+        }
       }
-      hud.drawText(18, 82, line4, 158, 206, 255, 2);
 
-      char line5[128];
-      std::snprintf(line5, sizeof(line5), "WORLD [%d/%zu]: %s",
-                    presetIdx + 1, presets.size(), curPreset.title.c_str());
-      hud.drawText(18, 106, line5, 240, 242, 252, 2);
-
-      hud.drawText(18, 132, "[1-4] 131K..1.05M  [P] PRESET  [V] VSYNC  [M] AUDIO  [SPACE] PAUSE",
-                   165, 174, 212, 1);
+      // Partial contiguous band upload (includes previous frame's bounds so HIDE UI clears cleanly!)
+      int uploadTop = std::min(hud.height, std::max(topUploadH, prevTopUploadH));
+      int uploadBot = std::max(uploadTop, std::min(botUploadY, prevBotUploadY));
+      prevTopUploadH = topUploadH;
+      prevBotUploadY = botUploadY;
 
       gl.glActiveTexture(GL_TEXTURE0_V);
       gl.glBindTexture(GL_TEXTURE_2D_V, hudTex);
-      gl.glTexSubImage2D(GL_TEXTURE_2D_V, 0, 0, 0, hud.width, hud.height, GL_RGBA_V, GL_UNSIGNED_BYTE_V, hud.rgba.data());
+      if (uploadTop > 0) {
+        gl.glTexSubImage2D(GL_TEXTURE_2D_V, 0, 0, 0, hud.width, uploadTop,
+                           GL_RGBA_V, GL_UNSIGNED_BYTE_V, hud.rgba.data());
+      }
+      if (uploadBot < hud.height) {
+        gl.glTexSubImage2D(GL_TEXTURE_2D_V, 0, 0, uploadBot, hud.width, hud.height - uploadBot,
+                           GL_RGBA_V, GL_UNSIGNED_BYTE_V,
+                           &hud.rgba[static_cast<size_t>(uploadBot) * hud.width * 4]);
+      }
     }
 
-    if (showHud) {
-      gl.glViewport(14, std::max(0, fboH - hud.height - 14), hud.width, hud.height);
-      gl.glEnable(GL_BLEND_V);
-      gl.glBlendFunc(GL_SRC_ALPHA_V, GL_ONE_MINUS_SRC_ALPHA_V);
-      gl.glUseProgram(progHud);
-      gl.glActiveTexture(GL_TEXTURE0_V);
-      gl.glBindTexture(GL_TEXTURE_2D_V, hudTex);
-      gl.glUniform1i(gl.glGetUniformLocation(progHud, "uHudTex"), 0);
-      gl.glDrawArrays(GL_TRIANGLES_V, 0, 3);
-      gl.glDisable(GL_BLEND_V);
-    }
+    gl.glViewport(0, 0, fboW, fboH);
+    gl.glEnable(GL_BLEND_V);
+    gl.glBlendFunc(GL_SRC_ALPHA_V, GL_ONE_MINUS_SRC_ALPHA_V);
+    gl.glUseProgram(progHud);
+    gl.glActiveTexture(GL_TEXTURE0_V);
+    gl.glBindTexture(GL_TEXTURE_2D_V, hudTex);
+    gl.glUniform1i(gl.glGetUniformLocation(progHud, "uHudTex"), 0);
+    gl.glDrawArrays(GL_TRIANGLES_V, 0, 3);
+    gl.glDisable(GL_BLEND_V);
 
     if (ffmpegPipe) {
       gl.glViewport(0, 0, fboW, fboH);
@@ -982,6 +1261,8 @@ int main(int argc, char** argv) {
   synth.stop();
   gl.glXMakeCurrent(dpy, None, nullptr);
   gl.glXDestroyContext(dpy, ctx);
+  XFreeCursor(dpy, arrowCursor);
+  XFreeCursor(dpy, handCursor);
   XDestroyWindow(dpy, win);
   XCloseDisplay(dpy);
   return 0;
