@@ -1,7 +1,7 @@
 #pragma once
 // Native GLSL 4.60 Shaders for BLACKWELL COSMOS v2.0 (NVIDIA GeForce RTX 5070):
-//  1) 3D Particle-Mesh Multigrid Poisson Self-Gravity Solver (128^3 -> 64^3 -> 32^3 -> 16^3 exact Green + V-cycle)
-//  2) 3D Compressible Gas FLIP/SPH Hydrodynamics & Von Neumann-Richtmyer Supersonic Shock Heating
+//  1) 3D Particle-Mesh Multigrid Poisson Self-Gravity Solver (128^3 -> 64^3 -> 32^3 -> 16^3 direct sum, cascadic multigrid)
+//  2) 3D Compressible Gas Particle-Grid Hydrodynamics & Von Neumann-Richtmyer Shock Heating
 //  3) 1,048,576-Particle Relativistic Symplectic Integrator + Kerr Black Hole Accretion Polar Jets
 //  4) Cataclysmic Type-II Supernova Sedov-Taylor Blastwave Compute Kernel
 //  5) General Relativistic Kerr Spinning Black Hole Null-Geodesic Ray-Tracer (Interstellar Torus + Shadow)
@@ -69,7 +69,7 @@ void main() {
 )GLSL";
 
 // ============================================================================
-// PASS A3: Build L0 Mass Field (128^3) + Compressible SPH/FLIP Shock Pressure
+// PASS A3: Build L0 Mass Field (128^3) + Particle-Grid Shock Pressure
 // ============================================================================
 static const char* kGridFluidAndL0Cs = R"GLSL(
 #version 460 core
@@ -185,7 +185,7 @@ void main() {
 )GLSL";
 
 // ============================================================================
-// PASS B2: Exact Open-Boundary All-Pairs 1/r Newtonian Green's Function on 16^3
+// PASS B2: Open-Boundary All-Pairs 1/r Newtonian Green's Function on 16^3
 // ============================================================================
 static const char* kCoarseExactPoisson16Cs = R"GLSL(
 #version 460 core
@@ -211,7 +211,8 @@ void main() {
   int iy = (int(idx) >> 4) & 15;
   int iz = int(idx) >> 8;
   vec3 myPos = (vec3(ix, iy, iz) + 0.5) * uCoarseCellSize;
-  float soft2 = (0.68 * uCoarseCellSize) * (0.68 * uCoarseCellSize);
+  // Potential at a cell's own centre: mean 1/r over a uniform cube is 2.38 / h
+  float selfInvR = 2.38 / uCoarseCellSize;
 
   float psi = 0.0;
   for (int tile = 0; tile < 4096; tile += 256) {
@@ -225,7 +226,7 @@ void main() {
     for (int j = 0; j < 256; ++j) {
       vec4 s = shTile[j];
       vec3 d = s.xyz - myPos;
-      psi += s.w * inversesqrt(dot(d, d) + soft2);
+      psi += s.w * (uint(tile + j) == idx ? selfInvR : inversesqrt(max(dot(d, d), 1.0)));
     }
     barrier();
   }
@@ -322,7 +323,7 @@ void main() {
   int iy = (c / uDim) % uDim;
   int iz = c / (uDim * uDim);
 
-  // Preserve open-boundary Dirichlet potential from exact coarse Green's function on outer shell!
+  // Preserve open-boundary Dirichlet potential from the coarse Green's function on outer shell!
   if (ix == 0 || ix == uDim - 1 || iy == 0 || iy == uDim - 1 || iz == 0 || iz == uDim - 1) {
     phiOut[c] = phiIn[c];
     return;
@@ -343,7 +344,7 @@ void main() {
 
 // ============================================================================
 // PASS C: Unified 1,048,576-Particle Relativistic Gravity + Self-Gravity +
-//         Compressible SPH Gas Shocks + Kerr Black Hole Polar Relativistic Jets!
+//         Compressible Gas Shocks + Kerr Black Hole Polar Relativistic Jets!
 // ============================================================================
 static const char* kParticleComputeGlsl = R"GLSL(
 #version 460 core
@@ -426,7 +427,10 @@ void main() {
     if (isBh && d2 < 22000.0) {
       vec3 spinDir = normalize(b.spinExtra.xyz + vec3(0.0, 0.0, 1e-4));
       vec3 relVel = v.xyz - b.velType.xyz;
-      vec3 gravMag = cross(spinDir, relVel) * (b.spinExtra.w * b.posGm.w * invR3 * 0.045);
+      // Gravitomagnetic dipole: repels prograde equatorial orbits, attracts retrograde ones
+      vec3 rHat = d * inversesqrt(max(d2, 1e-4));
+      vec3 dipole = 3.0 * dot(spinDir, rHat) * rHat - spinDir;
+      vec3 gravMag = cross(dipole, relVel) * (b.spinExtra.w * b.posGm.w * invR3 * 0.045);
       acc += gravMag;
     }
   }
@@ -455,7 +459,7 @@ void main() {
           (gridFluid[c + 128].w - gridFluid[c - 128].w) * inv2H,
           (gridFluid[c + 16384].w - gridFluid[c - 16384].w) * inv2H);
 
-      // Repulsive pressure-gradient acceleration + FLIP collisional shock viscosity
+      // Repulsive pressure-gradient acceleration + drag toward the grid's mean gas velocity
       acc -= clamp(gradP * 0.90, vec3(-16.0), vec3(16.0));
       vec3 dvFluid = flSelf.xyz - v.xyz;
       float dvMag2 = dot(dvFluid, dvFluid);
@@ -463,7 +467,7 @@ void main() {
         float shockFactor = clamp((flSelf.w - 0.6) * 0.18, 0.0, 1.0);
         float visc = clamp(0.45 * uDt * (0.25 + shockFactor), 0.0, 0.16);
         v.xyz += dvFluid * visc;
-        // Ignite 10,000,000 K plasma heating ONLY inside genuine supersonic shock fronts!
+        // Heat only where compression or velocity spread is strong (temperature is a unitless 0-4 value)
         if (shockFactor > 0.05 || dvMag2 > 420.0) {
           shockHeatAdd = clamp(shockFactor * 1.45 + max(0.0, dvMag2 - 420.0) * 0.0014, 0.0, 2.2) * uDt * 2.6;
         }
@@ -471,7 +475,7 @@ void main() {
     }
   }
 
-  // Radiative Stefan-Boltzmann cooling + shock heating
+  // Exponential cooling + shock heating
   float baseTemp = clamp(length(v.xyz) * 0.018, 0.08, 0.95);
   v.w = max(baseTemp, v.w * exp(-uDt * 0.42) + shockHeatAdd);
   v.w = min(v.w, 4.0);
@@ -497,7 +501,7 @@ void main() {
 
       p.xyz = bh.posGm.xyz + axis * (pole * (bh.colorRad.w * 1.30 + 5.0)) + ringOff;
       v.xyz = bh.velType.xyz + axis * (pole * jetSpeed) + cross(axis, ringOff) * (pole * 1.8);
-      v.w = 3.4; // Blinding 12,000,000 K synchrotron cyan-violet jet plasma!
+      v.w = 3.4; // Hot end of the unitless 0-4 scale: cyan-violet jet
       p.w = 2.0 * pole;
     } else {
       // Replenish outer accretion reservoir around this Black Hole
@@ -512,7 +516,9 @@ void main() {
   } else if (escaped || minStarR2 < 20.0) {
     float h1 = hash11(float(idx) * 0.317 + uTime);
     float h2 = hash11(float(idx) * 0.913 - uTime);
-    int anchor = (uBodyCount > 1 && p.w < 0.0) ? 1 : 0;
+    // Body 1 is galaxy B's core only while it is a black hole (not after a merger or in other presets)
+    bool hasCoreB = uBodyCount > 1 && bodies[1].velType.w > 0.5 && bodies[1].velType.w < 1.5;
+    int anchor = (hasCoreB && p.w < 0.0) ? 1 : 0;
     vec3 cPos = (uBodyCount > 0) ? bodies[anchor].posGm.xyz : uHubPos;
     vec3 cVel = (uBodyCount > 0) ? bodies[anchor].velType.xyz : vec3(0.0);
     float gm = (uBodyCount > 0) ? max(1500.0, bodies[anchor].posGm.w) : 18000.0;
@@ -549,25 +555,27 @@ layout(std430, binding = 1) buffer VelBuffer {
 
 uniform int uParticleCount;
 uniform vec3 uBlastCenter;
-uniform float uBlastRadius;   // e.g. 195.0
-uniform float uBlastVelocity; // e.g. 115.0
+uniform float uBlastRadius; // front radius at the start of this step
+uniform float uGrowthRate;  // radial speed / radius for gas inside the front
 
 void main() {
   uint idx = gl_GlobalInvocationID.x;
   if (idx >= uint(uParticleCount)) return;
 
   vec3 d = positions[idx].xyz - uBlastCenter;
-  float r2 = dot(d, d);
-  if (r2 > uBlastRadius * uBlastRadius) return;
+  float r = length(d);
+  if (r > uBlastRadius || r < 1e-3) return;
 
-  float r = sqrt(max(4.0, r2));
+  // Sedov-Taylor interior: replace the radial velocity with one proportional to radius
   vec3 dir = d / r;
-  float x = r / uBlastRadius;
-  // Sedov-Taylor shock profile: peaks near shock front + fierce inner ejecta core
-  float profile = (1.0 - x) * (0.55 + 1.45 * x);
   vec4 v = velocities[idx];
-  v.xyz += dir * (uBlastVelocity * profile);
-  v.w = max(v.w, 1.8 + 2.2 * (1.0 - x * 0.65)); // 12,000,000 K supernova shock plasma!
+  v.xyz += dir * (uGrowthRate * r - dot(v.xyz, dir));
+
+  // Shock heating scales with speed squared; the floor just keeps the front visible (artistic)
+  float s = uGrowthRate * uBlastRadius / 118.0;
+  float heat = 4.0 * min(1.0, s * s);
+  if (r > 0.8 * uBlastRadius) heat = max(heat, 1.2);
+  v.w = max(v.w, heat);
   velocities[idx] = v;
 }
 )GLSL";
@@ -669,6 +677,69 @@ vec3 sampleDeepCosmos(vec3 lDir) {
   return col;
 }
 
+// ---- Kerr null geodesics in Cartesian Kerr-Schild coordinates (exact for one hole; several are superposed) ----
+struct KerrHole {
+  vec3 pos;
+  vec3 axis;
+  float rs;    // 2M
+  float a;     // spin length, negated: rays are traced backwards in time from the camera
+  float rPlus; // horizon radius
+};
+KerrHole holes[8];
+int bhCount = 0;
+
+// Boyer-Lindquist radius of world point x
+float kerrRadius(KerrHole h, vec3 x) {
+  vec3 X = x - h.pos;
+  float z = dot(X, h.axis);
+  float R2 = dot(X, X) - h.a * h.a;
+  return sqrt(max(1e-4, 0.5 * (R2 + sqrt(R2 * R2 + 4.0 * h.a * h.a * z * z))));
+}
+
+// Metric is eta + f l l; returns f and the null vector l
+float kerrSchild(KerrHole h, vec3 x, out vec3 l) {
+  vec3 X = x - h.pos;
+  float z = dot(X, h.axis);
+  float r = kerrRadius(h, x);
+  float r2 = r * r;
+  l = (r * (X - z * h.axis) + h.a * cross(X, h.axis)) / (r2 + h.a * h.a) + h.axis * (z / r);
+  return h.rs * r2 * r / (r2 * r2 + h.a * h.a * z * z);
+}
+
+// Hamilton's equations for a photon with momentum p and energy E
+void kerrDeriv(vec3 x, vec3 p, float E, out vec3 dx, out vec3 dp) {
+  dx = p;
+  dp = vec3(0.0);
+  for (int k = 0; k < bhCount; ++k) {
+    KerrHole h = holes[k];
+    float a = h.a, a2 = a * a;
+    vec3 X = x - h.pos;
+    float z = dot(X, h.axis);
+    float R2 = dot(X, X) - a2;
+    float D = max(1e-4, sqrt(R2 * R2 + 4.0 * a2 * z * z));
+    float r2 = max(1e-4, 0.5 * (R2 + D));
+    float r = sqrt(r2);
+    float Q = r2 * r2 + a2 * z * z;
+    float d = r2 + a2;
+    float f = h.rs * r2 * r / Q;
+
+    vec3 perp = X - z * h.axis;
+    vec3 swirl = cross(X, h.axis);
+    float pz = dot(p, h.axis);
+    float pPerp = dot(p, perp);
+    float N = r * pPerp + a * dot(p, swirl);
+    vec3 l = (r * perp + a * swirl) / d + h.axis * (z / r);
+    float L = E + N / d + z * pz / r;
+
+    vec3 gradR = (r2 * X + a2 * z * h.axis) / (r * D);
+    vec3 gradF = (f / r) * (3.0 - 4.0 * r2 * r2 / Q) * gradR - h.axis * (2.0 * a2 * z * f / Q);
+    vec3 gradLp = (pPerp * gradR + r * (p - pz * h.axis) + a * cross(h.axis, p)) / d
+                - gradR * (2.0 * r * N / (d * d)) + h.axis * (pz / r) - gradR * (z * pz / r2);
+    dx -= f * L * l;
+    dp += 0.5 * L * L * gradF + f * L * gradLp;
+  }
+}
+
 void main() {
   vec4 farClip = uInvViewProj * vec4(vNdc, 1.0, 1.0);
   vec3 farWorld = farClip.xyz / max(1e-6, abs(farClip.w));
@@ -676,7 +747,6 @@ void main() {
 
   // Collect up to 8 active Kerr Black Holes for General Relativistic Null-Geodesic Ray-Tracing!
   int bhIndices[8];
-  int bhCount = 0;
   float minImpactRatio = 1e9;
   float entryT = 1e9;
 
@@ -702,61 +772,71 @@ void main() {
   bool swallowedByHorizon = false;
   vec3 rayDir = rd;
 
-  // TRUE GENERAL RELATIVISTIC KERR CURVED-PHOTON GEODESIC RAY-MARCHING
+  // Kerr null-geodesic ray marching
   if (uKerrMode > 0 && bhCount > 0 && minImpactRatio < 13.5) {
     int maxSteps = (uKerrMode >= 2) ? 54 : 30;
+    float maxStride = (uKerrMode >= 2) ? 0.95 : 1.5; // in units of Rs
+    for (int k = 0; k < bhCount; ++k) {
+      GpuBody bh = bodies[bhIndices[k]];
+      float rs = clamp(bh.colorRad.w * 1.18, 8.0, 36.0);
+      float aSpin = clamp(bh.spinExtra.w, 0.0, 0.96);
+      holes[k].pos = bh.posGm.xyz;
+      holes[k].axis = normalize(bh.spinExtra.xyz + vec3(0.0, 0.0, 1e-4));
+      holes[k].rs = rs;
+      holes[k].a = -0.5 * aSpin * rs;
+      holes[k].rPlus = 0.5 * rs * (1.0 + sqrt(1.0 - aSpin * aSpin));
+    }
+
+    // Photon momentum p and energy E such that the starting velocity points along the pixel ray
     vec3 rayPos = uCamEye + rd * entryT;
+    float sF = 0.0, sFk = 0.0, sFkk = 0.0;
+    vec3 l;
+    for (int k = 0; k < bhCount; ++k) {
+      float f = kerrSchild(holes[k], rayPos, l);
+      float lk = dot(l, rd);
+      sF += f; sFk += f * lk; sFkk += f * lk * lk;
+    }
+    float qa = max(0.05, 1.0 - sF);
+    float vt = (sFk + sqrt(sFk * sFk + qa * (1.0 + sFkk))) / qa;
+    vec3 p = rd;
+    float E = vt;
+    for (int k = 0; k < bhCount; ++k) {
+      float f = kerrSchild(holes[k], rayPos, l);
+      float L = vt + dot(l, rd);
+      p += f * L * l;
+      E -= f * L;
+    }
 
     for (int step = 0; step < maxSteps; ++step) {
-      float nearestRRatio = 1e9;
-      float nearestRs = 16.0;
-      vec3 totalCurvature = vec3(0.0);
-
+      float nearestRatio = 1e9;
+      float nearestR = 0.0;
+      int near = 0;
       for (int k = 0; k < bhCount; ++k) {
-        GpuBody bh = bodies[bhIndices[k]];
-        float rs = clamp(bh.colorRad.w * 1.18, 8.0, 36.0);
-        vec3 rVec = rayPos - bh.posGm.xyz;
-        float r2 = dot(rVec, rVec);
-        float r = sqrt(max(1e-3, r2));
-        vec3 sAxis = normalize(bh.spinExtra.xyz + vec3(0.0, 0.0, 1e-4));
-        float aSpin = clamp(bh.spinExtra.w, 0.0, 0.96);
-
-        // Kerr oblate event horizon check
-        float cosTheta = dot(rVec / r, sAxis);
-        float rHorizon = rs * (1.0 - 0.20 * aSpin * (1.0 - cosTheta * cosTheta));
-        if (r <= rHorizon) {
-          swallowedByHorizon = true;
-          break;
-        }
-
-        float ratio = r / rs;
-        if (ratio < nearestRRatio) {
-          nearestRRatio = ratio;
-          nearestRs = rs;
-        }
-
-        // Exact Schwarzschild/Kerr photon geodesic curvature: d^2x/ds^2 = -1.5 * Rs * |r x k|^2 / r^5 * r + frameDrag
-        vec3 hVec = cross(rVec, rayDir);
-        float h2 = dot(hVec, hVec);
-        float r5 = r2 * r2 * r;
-        vec3 bend = -rVec * (1.5 * rs * h2 / max(1.0, r5));
-        vec3 frameDrag = cross(sAxis, rayDir) * (0.95 * aSpin * rs * rs / max(1.0, r2 * r2));
-        totalCurvature += bend + frameDrag;
+        float r = kerrRadius(holes[k], rayPos);
+        if (r <= 1.02 * holes[k].rPlus) swallowedByHorizon = true;
+        if (r / holes[k].rs < nearestRatio) { nearestRatio = r / holes[k].rs; nearestR = r; near = k; }
       }
+      // A ray still circling close to a hole when the budget ends is captured, not background
+      if (step == maxSteps - 1 && nearestRatio < 1.6) swallowedByHorizon = true;
+      if (swallowedByHorizon) { transmittance = 0.0; break; }
 
-      if (swallowedByHorizon) {
-        transmittance = 0.0;
-        break;
-      }
+      // RK4 step, sized by distance to the nearest horizon
+      vec3 v1, v2, v3, v4, f1, f2, f3, f4;
+      kerrDeriv(rayPos, p, E, v1, f1);
+      float stride = clamp(0.6 * (nearestR - 0.6 * holes[near].rPlus), 0.03 * holes[near].rs, maxStride * holes[near].rs);
+      float h = stride / max(1e-4, length(v1));
+      kerrDeriv(rayPos + 0.5 * h * v1, p + 0.5 * h * f1, E, v2, f2);
+      kerrDeriv(rayPos + 0.5 * h * v2, p + 0.5 * h * f2, E, v3, f3);
+      kerrDeriv(rayPos + h * v3, p + h * f3, E, v4, f4);
+      vec3 nextPos = rayPos + (h / 6.0) * (v1 + 2.0 * v2 + 2.0 * v3 + v4);
+      p += (h / 6.0) * (f1 + 2.0 * f2 + 2.0 * f3 + f4);
 
-      // Adaptive step size: fine 0.28*Rs steps near the 1.5*Rs photon sphere, larger outside!
-      float ds = clamp(nearestRs * mix(0.24, 0.95, clamp((nearestRRatio - 1.35) / 8.0, 0.0, 1.0)), 2.0, 26.0);
-      vec3 midDir = normalize(rayDir + totalCurvature * (0.5 * ds));
-      vec3 nextPos = rayPos + midDir * ds;
-      rayDir = normalize(rayDir + totalCurvature * ds);
-
-      // Sample Volumetric Relativistic Accretion Torus around each Kerr Black Hole along curved segment!
-      vec3 segMid = 0.5 * (rayPos + nextPos);
+      // Volumetric disk: 3 samples per segment so long steps cannot jump over it
+      vec3 seg = nextPos - rayPos;
+      float ds = length(seg) / 3.0;
+      rayDir = normalize(seg);
+      for (int sub = 0; sub < 3; ++sub) {
+      vec3 segMid = rayPos + seg * ((float(sub) + 0.5) / 3.0);
       for (int k = 0; k < bhCount; ++k) {
         GpuBody bh = bodies[bhIndices[k]];
         float rs = clamp(bh.colorRad.w * 1.18, 8.0, 36.0);
@@ -810,8 +890,14 @@ void main() {
         }
       }
 
+      }
       rayPos = nextPos;
-      if (transmittance < 0.015 || (nearestRRatio > 14.5 && step > 10)) break;
+      if (transmittance < 0.015 || (nearestRatio > 14.5 && step > 10)) break;
+    }
+    if (!swallowedByHorizon) {
+      vec3 vEnd, fEnd;
+      kerrDeriv(rayPos, p, E, vEnd, fEnd);
+      rayDir = normalize(vEnd);
     }
   } else {
     // Fast weak-field Einstein deflection for stars, planets, and distant rays
@@ -877,7 +963,7 @@ void main() {
 )GLSL";
 
 // ============================================================================
-// RENDER PASS 2: 1,048,576 Relativistic Doppler + 10M K Shock-Heated Particles
+// RENDER PASS 2: 1,048,576 Relativistic Doppler + Shock-Heated Particles
 // ============================================================================
 static const char* kParticleVs = R"GLSL(
 #version 460 core
@@ -922,7 +1008,7 @@ void main() {
   vec3 base = mix(coolDust, warmStar, clamp(temp * 0.75, 0.0, 1.0));
   base = mix(base, vec3(0.24, 0.72, 1.0), clamp(doppler * 0.42 + 0.10, 0.0, 0.68));
 
-  // Supersonic gas shockwaves & Supernova / Polar Jet plasma erupt in rich electric cyan -> royal synchrotron violet!
+  // Supersonic gas shockwaves & Supernova / Polar Jet plasma erupt in rich electric cyan -> violet
   if (temp > 1.15) {
     base = mix(base, shockCyan, clamp((temp - 1.15) * 0.65, 0.0, 0.92));
   }

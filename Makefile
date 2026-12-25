@@ -4,7 +4,7 @@ LDFLAGS := -lX11 -ldl -lm -pthread
 
 TARGET := bin/blackwell-cosmos
 
-.PHONY: all run benchmark million clean
+.PHONY: all run benchmark million test clean
 
 all: $(TARGET)
 
@@ -20,6 +20,11 @@ million: $(TARGET)
 
 benchmark: $(TARGET)
 	./$(TARGET) --benchmark
+
+test: tests/test_physics.cpp include/harmonices_import.hpp
+	@mkdir -p bin
+	$(CXX) $(CXXFLAGS) tests/test_physics.cpp -o bin/test-physics
+	./bin/test-physics
 
 clean:
 	rm -rf bin

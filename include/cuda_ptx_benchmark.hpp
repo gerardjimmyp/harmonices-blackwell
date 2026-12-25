@@ -3,7 +3,7 @@
 // Compiles PTX 8.0 directly into native Blackwell (sm_120) SASS via libnvidia-ptxjitcompiler.so.1
 // and benchmarks:
 //  1) 2,097,152-particle (2M) 3D Symplectic Accretion Swarm vs 64 Massive Attractors
-//  2) 16,384 x 16,384 All-Pairs Direct O(N^2) 3D Gravitational N-Body Compute Stress Test
+//  2) 32,768 x 32,768 All-Pairs Direct O(N^2) 3D Gravitational N-Body Compute Stress Test
 
 #include "blackwell_abi.hpp"
 #include <chrono>
@@ -20,7 +20,7 @@ static const char* kBlackwellGravityPtx = R"PTX(
 .target sm_80
 .address_size 64
 
-// Kernel 1: Update N particles against M massive bodies in 3D symplectic leapfrog
+// Kernel 1: Update N particles against M massive bodies with a 3D symplectic Euler (kick-drift) step
 // Each body is float4(px, py, pz, G*mass). Each particle has pos(float4) and vel(float4).
 .visible .entry blackwell_accretion_step(
     .param .u64 param_pos,

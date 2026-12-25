@@ -308,8 +308,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcA(hwnd, msg, wp, lp);
 }
 
-struct SupernovaRing { Vec3f center; float radius = 10.f, maxRadius = 225.f; };
-
 } // namespace
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
@@ -556,14 +554,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
   };
 
   auto detonateSupernovaAt = [&](Vec3f bp, bool spawnRemnant) {
-    gl.glUseProgram(progSupernova);
-    gl.glUniform1i(gl.glGetUniformLocation(progSupernova, "uParticleCount"), static_cast<int>(activeParticles));
-    gl.glUniform3f(gl.glGetUniformLocation(progSupernova, "uBlastCenter"), bp.x, bp.y, bp.z);
-    gl.glUniform1f(gl.glGetUniformLocation(progSupernova, "uBlastRadius"), 215.0f);
-    gl.glUniform1f(gl.glGetUniformLocation(progSupernova, "uBlastVelocity"), 118.0f);
-    gl.glDispatchCompute((activeParticles + 255) / 256, 1, 1);
-    gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT_W | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT_W);
-    blastRings.push_back({bp, 10.f, 225.f});
+    blastRings.push_back(SupernovaRing{bp});
     synth.triggerSupernovaBoom(std::clamp((bp.x - hubPos.x) / 320.f, -0.75f, 0.75f));
     if (spawnRemnant && bodies.size() < kMaxBodies - 1) {
       MassiveBody rem{"Remnant Pulsar #" + std::to_string(rogueCounter++), 0, 2600.0, 5.8f, bp.x, bp.y, bp.z, 0, 0, 4.0, 2, 12};
@@ -712,9 +703,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     if (!paused) {
       if (autoSpin) camYaw += rawDt * 0.11f;
       simTime += physDt;
-      for (int s = 0; s < 8; ++s) stepYoshida4_3D(bodies, physDt / 8.0, 1.0, curPreset.softening);
-      for (auto& ring : blastRings) ring.radius += rawDt * 210.f;
-      blastRings.erase(std::remove_if(blastRings.begin(), blastRings.end(), [](const SupernovaRing& r){ return r.radius > r.maxRadius; }), blastRings.end());
+      for (int s = 0; s < 8; ++s) {
+        stepYoshida4_3D(bodies, physDt / 8.0, 1.0, curPreset.softening);
+        if (curPreset.dualGalaxyCollision) applyCoreDynamicalFriction(bodies, physDt / 8.0);
+      }
+      Vec3f mergedPos;
+      while (mergeOneBlackHolePair(bodies, curPreset.dualGalaxyCollision, mergedPos)) {
+        detonateSupernovaAt(mergedPos, false);
+        uiDirty = true;
+      }
       for (auto& b : bodies) { b.trail.push_back({(float)b.px, (float)b.py, (float)b.pz}); if (b.trail.size() > 200) b.trail.pop_front(); }
     }
 
@@ -791,7 +788,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
           gl.glUniform1i(gl.glGetUniformLocation(progPoissonJacobi, "uDim"), fd);
           gl.glUniform1i(gl.glGetUniformLocation(progPoissonJacobi, "uRhoOffset"), rO);
           gl.glUniform1f(gl.glGetUniformLocation(progPoissonJacobi, "uCellSize"), kDomainSize / fd);
-          for (int it = 0; it < 3; ++it) {
+          for (int it = 0; it < poissonSweeps(fd); ++it) {
             bool ev = (it % 2 == 0);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER_W, 6, ev ? ssboPhiB : ssboPhiA);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER_W, 7, ev ? ssboPhiA : ssboPhiB);
@@ -802,6 +799,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         solveF(32, kOff32); solveF(64, kOff64); solveF(128, kOff128);
         gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER_W, 6, ssboPhiA);
       }
+
+      // Sweep live supernova fronts through the swarm before the particle step
+      for (auto& ring : blastRings) {
+        float r0 = ring.radius;
+        float growth = ring.advance(physDt);
+        gl.glUseProgram(progSupernova);
+        gl.glUniform1i(gl.glGetUniformLocation(progSupernova, "uParticleCount"), static_cast<int>(activeParticles));
+        gl.glUniform3f(gl.glGetUniformLocation(progSupernova, "uBlastCenter"), ring.center.x, ring.center.y, ring.center.z);
+        gl.glUniform1f(gl.glGetUniformLocation(progSupernova, "uBlastRadius"), r0);
+        gl.glUniform1f(gl.glGetUniformLocation(progSupernova, "uGrowthRate"), growth);
+        gl.glDispatchCompute((activeParticles + 255) / 256, 1, 1);
+        gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT_W);
+      }
+      blastRings.erase(std::remove_if(blastRings.begin(), blastRings.end(),
+                                      [](const SupernovaRing& r) { return r.finished(); }),
+                       blastRings.end());
 
       gl.glUseProgram(progCompute);
       gl.glUniform1i(gl.glGetUniformLocation(progCompute, "uParticleCount"), (int)activeParticles);

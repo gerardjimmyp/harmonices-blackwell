@@ -5,13 +5,13 @@
 ## Four Combined GPU Compute & Relativistic Rendering Pillars
 
 1. **General Relativistic Kerr Spinning Black Hole Geodesic Ray-Tracer (`KERR:ULTRA`):**
-   54-step per-pixel curved-photon null-geodesic integration around up to 8 simultaneous moving Kerr black holes ($a/M \le 0.96$), rendering the asymmetric D-shaped Event Horizon shadow, $r = 1.5 R_s$ photon sphere, Lense-Thirring frame-dragging, $D^3$ Doppler beaming, *Interstellar* over/under lensed accretion arches, and **relativistic bipolar synchrotron polar jets**.
+   Per-pixel photon paths (up to 54 RK4 steps) through the Kerr metric in Kerr–Schild coordinates, around up to 8 moving black holes ($a/M \le 0.96$). Exact Kerr geometry for a single hole; several holes are superposed, which is an approximation. Renders the asymmetric D-shaped shadow (measured edges within 2% of the Kerr values at $a/M = 0.94$ in `ULTRA`), Lense–Thirring frame-dragging, approximately $D^3$ Doppler beaming, *Interstellar*-style over/under lensed disk arches, and stylized bipolar polar jets.
 2. **1,048,576-Particle 3D Multigrid Poisson Self-Gravity (`SELF-GRAV:ON`):**
-   `128³ → 64³ → 32³ → 16³` 3D mass pyramid with shared-memory exact open-boundary $1/r$ Green's function on `16³` + Multigrid V-cycle Jacobi Poisson relaxation—powering true **Milky Way × Andromeda** 1-million-star spiral galaxy collisions and mergers (`~140 MB` total GPU memory footprint).
-3. **3D Compressible Gas Hydrodynamics & Supersonic Shockwaves (`GAS SHOCK:ON`):**
-   Polytropic $\gamma = 5/3$ gas pressure + Von Neumann–Richtmyer supersonic shock heating ($\nabla \cdot \vec{u} < 0$), igniting colliding galaxy gas arms and bow shocks into **10,000,000 K cyan-violet plasma**.
+   `128³ → 64³ → 32³ → 16³` mass pyramid, a direct all-pairs $1/r$ solve with open boundaries on `16³`, then cascadic multigrid (damped Jacobi relaxation, coarse to fine). Measured acceleration error is about 6% against an exact grid solve. Drives the **Milky Way × Andromeda** preset: a close pass, tidal arms and a merger. The two galaxy cores lose orbital energy through a simplified dynamical-friction model. Simulation buffers use about 121 MiB of GPU memory; the whole process uses about 200 MiB.
+3. **3D Compressible Gas & Shock Heating (`GAS SHOCK:ON`):**
+   Grid-based (particle-in-cell style) gas with polytropic $\gamma = 5/3$ pressure and Von Neumann–Richtmyer artificial viscosity where the flow compresses ($\nabla \cdot \vec{u} < 0$). Shocked gas glows cyan to violet; temperature is a unitless visual scale, not kelvin.
 4. **Interactive Sandbox Weapons & 48 kHz Polyphonic Audio:**
-   Click-and-drag in 3D space (with live 52-step curved trajectory preview) to sling **Rogue Spinning Kerr Black Holes** or **Magnetar Pulsars**, or detonate **Sedov-Taylor Type-II Supernovae**, paired with 48 kHz stereo Keplerian modal chimes, gravitational-wave chirps, and shock booms (CoreAudio on macOS, WinMM on Windows, PipeWire on Linux).
+   Click-and-drag in 3D space (with live 52-step curved trajectory preview) to sling **Rogue Spinning Kerr Black Holes** or **Magnetar Pulsars**, or detonate **supernovae** whose blast front follows the Sedov–Taylor law $R \propto t^{2/5}$, paired with 48 kHz stereo Keplerian modal chimes, gravitational-wave chirps, and shock booms (CoreAudio on macOS, WinMM on Windows, PipeWire on Linux).
 
 ---
 
@@ -25,7 +25,7 @@ open dist/BlackwellCosmos.app
 # Redistributable installer generated at:
 #   dist/BlackwellCosmos-v2.0.0-macOS-AppleSilicon-arm64.dmg
 ```
-*(When sharing an unsigned `.dmg` with another Mac user, have them **Right-Click → Open** on first launch, or run `xattr -cr /Applications/BlackwellCosmos.app`.)*
+*(When sharing an unsigned `.dmg` with another Mac user, have them run `xattr -cr /Applications/BlackwellCosmos.app` before first launch. **Right-Click → Open** also works on macOS 14 and earlier.)*
 
 ### 2. Linux (`x86_64` — NVIDIA RTX / AMD / Intel)
 ```bash
