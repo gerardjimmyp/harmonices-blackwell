@@ -1,7 +1,7 @@
 #pragma once
 // Native Apple Metal 3 Shading Language (MSL) Kernels & Shaders for Apple Silicon (M1 / M2 / M3 / M4 / M5)
 // Runs 100% natively on Unified Memory (24 GB M5 -> < 150 MB GPU footprint, zero PCIe copy overhead):
-//  - 9 Metal Compute Kernels: 128^3 Multigrid Poisson Self-Gravity + 128^3 Compressible SPH Gas Shocks +
+//  - 9 Metal Compute Kernels: 128^3 Multigrid Poisson Self-Gravity + 128^3 Compressible Gas Shocks +
 //    1,048,576 Relativistic Particles + Kerr Polar Jets + Sedov-Taylor Supernova Blastwave
 //  - 7 Metal HDR Render Shaders: 54-Step Kerr Null-Geodesic Ray-Tracer, Doppler/Shock Particles,
 //    3D Event Horizon/Pulsar/World Spheres, Anti-Aliased 3D Ribbons, RGBA16Float Bloom, ACES & Interactive UI
@@ -33,8 +33,8 @@ struct LevelParams {
 };
 
 struct BlastParams {
-  float4 centerRad; // xyz = blastCenter, w = blastRadius
-  float4 velCount;  // x = blastVelocity, y = particleCount
+  float4 centerRad;   // xyz = blastCenter, w = front radius at the start of this step
+  float4 growthCount; // x = radial speed / radius inside the front, y = particleCount
 };
 
 struct CameraUniforms {
@@ -166,7 +166,8 @@ kernel void csCoarseExact16(
   uint iy = (gid >> 4u) & 15u;
   uint iz = gid >> 8u;
   float3 myPos = (float3(ix, iy, iz) + 0.5f) * h;
-  float soft2 = (0.68f * h) * (0.68f * h);
+  // Potential at a cell's own centre: mean 1/r over a uniform cube is 2.38 / h
+  float selfInvR = 2.38f / h;
 
   float psi = 0.0f;
   for (uint tile = 0u; tile < 4096u; tile += 256u) {
@@ -178,7 +179,7 @@ kernel void csCoarseExact16(
     for (uint j = 0u; j < 256u; ++j) {
       float4 s = shTile[j];
       float3 d = s.xyz - myPos;
-      psi += s.w * rsqrt(dot(d, d) + soft2);
+      psi += s.w * ((tile + j) == gid ? selfInvR : rsqrt(max(dot(d, d), 1.0f)));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -303,7 +304,10 @@ kernel void csParticleStep(
     if (isBh && d2 < 22000.0f) {
       float3 spinDir = normalize(b.spinExtra.xyz + float3(0.0f, 0.0f, 1e-4f));
       float3 relVel = v.xyz - b.velType.xyz;
-      acc += cross(spinDir, relVel) * (b.spinExtra.w * b.posGm.w * invR3 * 0.045f);
+      // Gravitomagnetic dipole: repels prograde equatorial orbits, attracts retrograde ones
+      float3 rHat = d * rsqrt(max(d2, 1e-4f));
+      float3 dipole = 3.0f * dot(spinDir, rHat) * rHat - spinDir;
+      acc += cross(dipole, relVel) * (b.spinExtra.w * b.posGm.w * invR3 * 0.045f);
     }
   }
 
@@ -376,7 +380,9 @@ kernel void csParticleStep(
   } else if (escaped || minStarR2 < 20.0f) {
     float h1 = hash11Mtl(float(gid) * 0.317f + simTime);
     float h2 = hash11Mtl(float(gid) * 0.913f - simTime);
-    uint anchor = (bodyCount > 1u && p.w < 0.0f) ? 1u : 0u;
+    // Body 1 is galaxy B's core only while it is a black hole (not after a merger or in other presets)
+    bool hasCoreB = bodyCount > 1u && bodies[1].velType.w > 0.5f && bodies[1].velType.w < 1.5f;
+    uint anchor = (hasCoreB && p.w < 0.0f) ? 1u : 0u;
     float3 cPos = (bodyCount > 0u) ? bodies[anchor].posGm.xyz : hubPos;
     float3 cVel = (bodyCount > 0u) ? bodies[anchor].velType.xyz : float3(0.0f);
     float gm = (bodyCount > 0u) ? max(1500.0f, bodies[anchor].posGm.w) : 18000.0f;
@@ -401,17 +407,23 @@ kernel void csSupernovaBlast(
     device float4* velocities [[buffer(1)]],
     constant BlastParams& blast [[buffer(2)]],
     uint gid [[thread_position_in_grid]]) {
-  if (gid >= uint(blast.velCount.y + 0.5f)) return;
+  if (gid >= uint(blast.growthCount.y + 0.5f)) return;
   float3 d = positions[gid].xyz - blast.centerRad.xyz;
   float rad = blast.centerRad.w;
-  float r2 = dot(d, d);
-  if (r2 > rad * rad) return;
-  float r = sqrt(max(4.0f, r2));
-  float x = r / rad;
-  float profile = (1.0f - x) * (0.55f + 1.45f * x);
+  float growth = blast.growthCount.x;
+  float r = length(d);
+  if (r > rad || r < 1e-3f) return;
+
+  // Sedov-Taylor interior: replace the radial velocity with one proportional to radius
+  float3 dir = d / r;
   float4 v = velocities[gid];
-  v.xyz += (d / r) * (blast.velCount.x * profile);
-  v.w = max(v.w, 1.8f + 2.2f * (1.0f - x * 0.65f));
+  v.xyz += dir * (growth * r - dot(v.xyz, dir));
+
+  // Shock heating scales with speed squared; the floor just keeps the front visible (artistic)
+  float s = growth * rad / 118.0f;
+  float heat = 4.0f * min(1.0f, s * s);
+  if (r > 0.8f * rad) heat = max(heat, 1.2f);
+  v.w = max(v.w, heat);
   velocities[gid] = v;
 }
 
@@ -489,6 +501,67 @@ inline float3 sampleDeepCosmosMtl(float3 lDir, float uTime) {
   return col;
 }
 
+// ---- Kerr null geodesics in Cartesian Kerr-Schild coordinates (exact for one hole; several are superposed) ----
+struct KerrHole {
+  float3 pos;
+  float3 axis;
+  float rs;    // 2M
+  float a;     // spin length, negated: rays are traced backwards in time from the camera
+  float rPlus; // horizon radius
+};
+
+// Boyer-Lindquist radius of world point x
+float kerrRadius(KerrHole h, float3 x) {
+  float3 X = x - h.pos;
+  float z = dot(X, h.axis);
+  float R2 = dot(X, X) - h.a * h.a;
+  return sqrt(max(1e-4f, 0.5f * (R2 + sqrt(R2 * R2 + 4.0f * h.a * h.a * z * z))));
+}
+
+// Metric is eta + f l l; returns f and the null vector l
+float kerrSchild(KerrHole h, float3 x, thread float3& l) {
+  float3 X = x - h.pos;
+  float z = dot(X, h.axis);
+  float r = kerrRadius(h, x);
+  float r2 = r * r;
+  l = (r * (X - z * h.axis) + h.a * cross(X, h.axis)) / (r2 + h.a * h.a) + h.axis * (z / r);
+  return h.rs * r2 * r / (r2 * r2 + h.a * h.a * z * z);
+}
+
+// Hamilton's equations for a photon with momentum p and energy E
+void kerrDeriv(thread const KerrHole* holes, int bhCount, float3 x, float3 p, float E, thread float3& dx, thread float3& dp) {
+  dx = p;
+  dp = float3(0.0f);
+  for (int k = 0; k < bhCount; ++k) {
+    KerrHole h = holes[k];
+    float a = h.a, a2 = a * a;
+    float3 X = x - h.pos;
+    float z = dot(X, h.axis);
+    float R2 = dot(X, X) - a2;
+    float D = max(1e-4f, sqrt(R2 * R2 + 4.0f * a2 * z * z));
+    float r2 = max(1e-4f, 0.5f * (R2 + D));
+    float r = sqrt(r2);
+    float Q = r2 * r2 + a2 * z * z;
+    float d = r2 + a2;
+    float f = h.rs * r2 * r / Q;
+
+    float3 perp = X - z * h.axis;
+    float3 swirl = cross(X, h.axis);
+    float pz = dot(p, h.axis);
+    float pPerp = dot(p, perp);
+    float N = r * pPerp + a * dot(p, swirl);
+    float3 l = (r * perp + a * swirl) / d + h.axis * (z / r);
+    float L = E + N / d + z * pz / r;
+
+    float3 gradR = (r2 * X + a2 * z * h.axis) / (r * D);
+    float3 gradF = (f / r) * (3.0f - 4.0f * r2 * r2 / Q) * gradR - h.axis * (2.0f * a2 * z * f / Q);
+    float3 gradLp = (pPerp * gradR + r * (p - pz * h.axis) + a * cross(h.axis, p)) / d
+                - gradR * (2.0f * r * N / (d * d)) + h.axis * (pz / r) - gradR * (z * pz / r2);
+    dx -= f * L * l;
+    dp += 0.5f * L * L * gradF + f * L * gradLp;
+  }
+}
+
 fragment float4 fsKerrSpacetimeBg(
     FullscreenOut in [[stage_in]],
     constant CameraUniforms& cam [[buffer(0)]],
@@ -533,44 +606,69 @@ fragment float4 fsKerrSpacetimeBg(
 
   if (kerrMode > 0 && bhCount > 0 && minImpactRatio < 13.5f) {
     int maxSteps = (kerrMode >= 2) ? 54 : 30;
+    float maxStride = (kerrMode >= 2) ? 0.95f : 1.5f; // in units of Rs
+    KerrHole holes[8];
+    for (int k = 0; k < bhCount; ++k) {
+      GpuBody bh = bodies[bhIndices[k]];
+      float rs = clamp(bh.colorRad.w * 1.18f, 8.0f, 36.0f);
+      float aSpin = clamp(bh.spinExtra.w, 0.0f, 0.96f);
+      holes[k].pos = bh.posGm.xyz;
+      holes[k].axis = normalize(bh.spinExtra.xyz + float3(0.0f, 0.0f, 1e-4f));
+      holes[k].rs = rs;
+      holes[k].a = -0.5f * aSpin * rs;
+      holes[k].rPlus = 0.5f * rs * (1.0f + sqrt(1.0f - aSpin * aSpin));
+    }
+
+    // Photon momentum p and energy E such that the starting velocity points along the pixel ray
     float3 rayPos = camEye + rd * entryT;
+    float sF = 0.0f, sFk = 0.0f, sFkk = 0.0f;
+    float3 l;
+    for (int k = 0; k < bhCount; ++k) {
+      float f = kerrSchild(holes[k], rayPos, l);
+      float lk = dot(l, rd);
+      sF += f; sFk += f * lk; sFkk += f * lk * lk;
+    }
+    float qa = max(0.05f, 1.0f - sF);
+    float vt = (sFk + sqrt(sFk * sFk + qa * (1.0f + sFkk))) / qa;
+    float3 p = rd;
+    float E = vt;
+    for (int k = 0; k < bhCount; ++k) {
+      float f = kerrSchild(holes[k], rayPos, l);
+      float L = vt + dot(l, rd);
+      p += f * L * l;
+      E -= f * L;
+    }
 
     for (int step = 0; step < maxSteps; ++step) {
       float nearestRatio = 1e9f;
-      float nearestRs = 16.0f;
-      float3 totalCurv = float3(0.0f);
-
+      float nearestR = 0.0f;
+      int near = 0;
       for (int k = 0; k < bhCount; ++k) {
-        GpuBody bh = bodies[bhIndices[k]];
-        float rs = clamp(bh.colorRad.w * 1.18f, 8.0f, 36.0f);
-        float3 rVec = rayPos - bh.posGm.xyz;
-        float r2 = dot(rVec, rVec);
-        float r = sqrt(max(1e-3f, r2));
-        float3 sAxis = normalize(bh.spinExtra.xyz + float3(0.0f, 0.0f, 1e-4f));
-        float aSpin = clamp(bh.spinExtra.w, 0.0f, 0.96f);
-
-        float cosTh = dot(rVec / r, sAxis);
-        float rHor = rs * (1.0f - 0.20f * aSpin * (1.0f - cosTh * cosTh));
-        if (r <= rHor) { swallowed = true; break; }
-
-        float ratio = r / rs;
-        if (ratio < nearestRatio) { nearestRatio = ratio; nearestRs = rs; }
-
-        float3 hVec = cross(rVec, rayDir);
-        float h2 = dot(hVec, hVec);
-        float r5 = r2 * r2 * r;
-        totalCurv += -rVec * (1.5f * rs * h2 / max(1.0f, r5)) +
-                     cross(sAxis, rayDir) * (0.95f * aSpin * rs * rs / max(1.0f, r2 * r2));
+        float r = kerrRadius(holes[k], rayPos);
+        if (r <= 1.02f * holes[k].rPlus) swallowed = true;
+        if (r / holes[k].rs < nearestRatio) { nearestRatio = r / holes[k].rs; nearestR = r; near = k; }
       }
-
+      // A ray still circling close to a hole when the budget ends is captured, not background
+      if (step == maxSteps - 1 && nearestRatio < 1.6f) swallowed = true;
       if (swallowed) { transmittance = 0.0f; break; }
 
-      float ds = clamp(nearestRs * mix(0.24f, 0.95f, clamp((nearestRatio - 1.35f) / 8.0f, 0.0f, 1.0f)), 2.0f, 26.0f);
-      float3 midDir = normalize(rayDir + totalCurv * (0.5f * ds));
-      float3 nextPos = rayPos + midDir * ds;
-      rayDir = normalize(rayDir + totalCurv * ds);
+      // RK4 step, sized by distance to the nearest horizon
+      float3 v1, v2, v3, v4, f1, f2, f3, f4;
+      kerrDeriv(holes, bhCount, rayPos, p, E, v1, f1);
+      float stride = clamp(0.6f * (nearestR - 0.6f * holes[near].rPlus), 0.03f * holes[near].rs, maxStride * holes[near].rs);
+      float h = stride / max(1e-4f, length(v1));
+      kerrDeriv(holes, bhCount, rayPos + 0.5f * h * v1, p + 0.5f * h * f1, E, v2, f2);
+      kerrDeriv(holes, bhCount, rayPos + 0.5f * h * v2, p + 0.5f * h * f2, E, v3, f3);
+      kerrDeriv(holes, bhCount, rayPos + h * v3, p + h * f3, E, v4, f4);
+      float3 nextPos = rayPos + (h / 6.0f) * (v1 + 2.0f * v2 + 2.0f * v3 + v4);
+      p += (h / 6.0f) * (f1 + 2.0f * f2 + 2.0f * f3 + f4);
 
-      float3 segMid = 0.5f * (rayPos + nextPos);
+      // Volumetric disk: 3 samples per segment so long steps cannot jump over it
+      float3 seg = nextPos - rayPos;
+      float ds = length(seg) / 3.0f;
+      rayDir = normalize(seg);
+      for (int sub = 0; sub < 3; ++sub) {
+      float3 segMid = rayPos + seg * ((float(sub) + 0.5f) / 3.0f);
       for (int k = 0; k < bhCount; ++k) {
         GpuBody bh = bodies[bhIndices[k]];
         float rs = clamp(bh.colorRad.w * 1.18f, 8.0f, 36.0f);
@@ -616,8 +714,14 @@ fragment float4 fsKerrSpacetimeBg(
           }
         }
       }
+      }
       rayPos = nextPos;
       if (transmittance < 0.015f || (nearestRatio > 14.5f && step > 10)) break;
+    }
+    if (!swallowed) {
+      float3 vEnd, fEnd;
+      kerrDeriv(holes, bhCount, rayPos, p, E, vEnd, fEnd);
+      rayDir = normalize(vEnd);
     }
   } else {
     float3 deflect = float3(0.0f);

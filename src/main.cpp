@@ -1,7 +1,7 @@
 // BLACKWELL COSMOS v2.0 — Native C++20 NVIDIA RTX 5070 Blackwell GPU Astrophysics Sandbox
 // Combines ALL FOUR bare-metal GPU pillars in GDDR7 VRAM (Zero Browser):
 //  1) 1,048,576-Particle 3D Multigrid Poisson Self-Gravity (Milky Way x Andromeda Mergers)
-//  2) 3D Compressible Gas FLIP/SPH Hydrodynamics & 10,000,000 K Supersonic Shockwaves
+//  2) 3D Compressible Gas Particle-Grid Hydrodynamics & Shock Heating
 //  3) True General Relativistic Kerr Spinning Black Hole Null-Geodesic Ray-Tracer + Polar Jets
 //  4) Interactive 3D Rogue Black Hole / Magnetar Pulsar Slingshot & Supernova Blast Sandbox
 
@@ -27,14 +27,14 @@
 
 namespace {
 
-constexpr uint32_t kMaxGpuParticles = 1048576; // 1,048,576 self-gravitating SPH particles in GDDR7!
+constexpr uint32_t kMaxGpuParticles = 1048576; // 1,048,576 self-gravitating gas particles in GDDR7!
 constexpr uint32_t kMaxBodies = 64;
 constexpr uint32_t kMaxRibbons = 32000;
 constexpr int kGridDim = 128;
 constexpr int kGridVoxels = kGridDim * kGridDim * kGridDim; // 2,097,152 voxels
 constexpr int kRhoPyramidFloats = 2097152 + 262144 + 32768 + 4096; // 2,396,160 floats
 
-// Pyramid offsets for 128^3 -> 64^3 -> 32^3 -> 16^3 Multigrid V-Cycle
+// Pyramid offsets for 128^3 -> 64^3 -> 32^3 -> 16^3 cascadic multigrid
 constexpr int kOff128 = 0;
 constexpr int kOff64  = 2097152;
 constexpr int kOff32  = 2097152 + 262144;
@@ -234,12 +234,10 @@ std::string formatWithCommas(uint32_t val) {
   return s;
 }
 
-struct SupernovaRing {
-  Vec3f center;
-  float radius = 8.0f;
-  float maxRadius = 210.0f;
-  float age = 0.0f;
-};
+// True only when NVIDIA's kernel driver is loaded and the user has not chosen a GPU themselves.
+bool shouldForceNvidiaGlx(const char* driverFile, const char* primeEnv, const char* vendorEnv) {
+  return !primeEnv && !vendorEnv && access(driverFile, R_OK) == 0;
+}
 
 } // namespace
 
@@ -252,7 +250,7 @@ int main(int argc, char** argv) {
   int recordSeconds = 8;
   int maxFrames = 0;
   int cliPresetOneBased = 1;
-  uint32_t activeParticles = 1048576; // Default directly to 1,048,576 self-gravitating SPH particles!
+  uint32_t activeParticles = 1048576; // Default directly to 1,048,576 self-gravitating gas particles!
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -272,7 +270,7 @@ int main(int argc, char** argv) {
       cliPresetOneBased = std::max(1, std::atoi(argv[++i]));
     } else if (a == "--help" || a == "-h") {
       std::printf(
-          "BLACKWELL COSMOS v2.0 — Native RTX 5070 Relativistic Self-Gravitating SPH & Kerr Black Hole Studio\n"
+          "BLACKWELL COSMOS v2.0 — Native RTX 5070 Relativistic Self-Gravitating Gas & Kerr Black Hole Studio\n"
           "Usage:\n"
           "  ./bin/blackwell-cosmos                       Launch interactive 1M-particle RTX 5070 studio\n"
           "  ./bin/blackwell-cosmos --benchmark           Run bare-metal CUDA 13.0 PTX silicon benchmark\n"
@@ -287,9 +285,9 @@ int main(int argc, char** argv) {
     return runBlackwellCudaBenchmark();
   }
 
-  // Self-bootstrap NVIDIA PRIME Render Offload BEFORE libGL.so.1 loads
-  const char* primeEnv = std::getenv("__NV_PRIME_RENDER_OFFLOAD");
-  if (!primeEnv || std::string(primeEnv) != "1") {
+  // On NVIDIA systems (including hybrid laptops), select the NVIDIA GPU BEFORE libGL.so.1 loads.
+  if (shouldForceNvidiaGlx("/proc/driver/nvidia/version", std::getenv("__NV_PRIME_RENDER_OFFLOAD"),
+                           std::getenv("__GLX_VENDOR_LIBRARY_NAME"))) {
     setenv("__NV_PRIME_RENDER_OFFLOAD", "1", 1);
     setenv("__GLX_VENDOR_LIBRARY_NAME", "nvidia", 1);
     setenv("__VK_LAYER_NV_optimus", "NVIDIA_only", 1);
@@ -348,7 +346,7 @@ int main(int argc, char** argv) {
 
   Atom wmDelete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
   XSetWMProtocols(dpy, win, &wmDelete, 1);
-  XStoreName(dpy, win, "BLACKWELL COSMOS v2.0 — Relativistic Kerr Ray-Tracer, 1M Self-Gravitating SPH & Rogue Black Hole Sandbox");
+  XStoreName(dpy, win, "BLACKWELL COSMOS v2.0 — Relativistic Kerr Ray-Tracer, 1M Self-Gravitating Gas & Rogue Black Hole Sandbox");
   XMapWindow(dpy, win);
 
   int ctxAttribs[] = {
@@ -796,15 +794,7 @@ int main(int argc, char** argv) {
   };
 
   auto detonateSupernovaAt = [&](Vec3f blastPos, bool spawnRemnantPulsar) {
-    gl.glUseProgram(progSupernova);
-    gl.glUniform1i(gl.glGetUniformLocation(progSupernova, "uParticleCount"), static_cast<int>(activeParticles));
-    gl.glUniform3f(gl.glGetUniformLocation(progSupernova, "uBlastCenter"), blastPos.x, blastPos.y, blastPos.z);
-    gl.glUniform1f(gl.glGetUniformLocation(progSupernova, "uBlastRadius"), 215.0f);
-    gl.glUniform1f(gl.glGetUniformLocation(progSupernova, "uBlastVelocity"), 118.0f);
-    gl.glDispatchCompute((activeParticles + 255) / 256, 1, 1);
-    gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT_V | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT_V);
-
-    blastRings.push_back({blastPos, 10.0f, 225.0f, 0.0f});
+    blastRings.push_back(SupernovaRing{blastPos});
     float pan = std::clamp((blastPos.x - hubPos.x) / 320.0f, -0.75f, 0.75f);
     synth.triggerSupernovaBoom(pan);
 
@@ -1119,49 +1109,15 @@ int main(int argc, char** argv) {
       double h = physDt / sub;
       for (int s = 0; s < sub; ++s) {
         stepYoshida4_3D(bodies, h, 1.0, curPreset.softening);
+        if (curPreset.dualGalaxyCollision) applyCoreDynamicalFriction(bodies, h);
       }
 
-      // Relativistic Black Hole Binary Merger & Gravitational-Wave Ringdown Blast!
-      for (size_t i = 0; i < bodies.size(); ++i) {
-        for (size_t j = i + 1; j < bodies.size(); ++j) {
-          if (!bodies[i].isBlackHole && !bodies[j].isBlackHole) continue;
-          if (!bodies[i].isRogue && !bodies[j].isRogue && !curPreset.dualGalaxyCollision) continue;
-          double dx = bodies[j].px - bodies[i].px;
-          double dy = bodies[j].py - bodies[i].py;
-          double dz = bodies[j].pz - bodies[i].pz;
-          double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-          double mergeDist = (bodies[i].radius + bodies[j].radius) * 0.72;
-          if (dist < mergeDist) {
-            double m1 = bodies[i].mass, m2 = bodies[j].mass, mt = m1 + m2;
-            Vec3f mPos{
-                static_cast<float>((m1 * bodies[i].px + m2 * bodies[j].px) / mt),
-                static_cast<float>((m1 * bodies[i].py + m2 * bodies[j].py) / mt),
-                static_cast<float>((m1 * bodies[i].pz + m2 * bodies[j].pz) / mt)};
-            bodies[i].px = mPos.x; bodies[i].py = mPos.y; bodies[i].pz = mPos.z;
-            bodies[i].vx = (m1 * bodies[i].vx + m2 * bodies[j].vx) / mt;
-            bodies[i].vy = (m1 * bodies[i].vy + m2 * bodies[j].vy) / mt;
-            bodies[i].vz = (m1 * bodies[i].vz + m2 * bodies[j].vz) / mt;
-            bodies[i].mass = std::min(65000.0, mt);
-            bodies[i].radius = std::min(28.0f, std::cbrt(static_cast<float>(mt / 1000.0)) * 6.8f);
-            bodies[i].isBlackHole = true;
-            bodies[i].kerrSpin = 0.95f;
-            bodies[i].pulseGlow = 2.5f;
-            bodies.erase(bodies.begin() + static_cast<ptrdiff_t>(j));
-            detonateSupernovaAt(mPos, false);
-            uiDirty = true;
-            break;
-          }
-        }
+      // Black hole mergers (galaxy cores and slung rogues), each with a blast.
+      Vec3f mergedPos;
+      while (mergeOneBlackHolePair(bodies, curPreset.dualGalaxyCollision, mergedPos)) {
+        detonateSupernovaAt(mergedPos, false);
+        uiDirty = true;
       }
-
-      // Evolve expanding Supernova 3D shock rings
-      for (auto& ring : blastRings) {
-        ring.age += rawDt;
-        ring.radius += rawDt * 210.0f;
-      }
-      blastRings.erase(std::remove_if(blastRings.begin(), blastRings.end(),
-                                      [](const SupernovaRing& r) { return r.radius > r.maxRadius; }),
-                       blastRings.end());
 
       // Meridian spoke crossings -> PipeWire polyphonic Keplerian chimes!
       if (!bodies.empty()) {
@@ -1244,7 +1200,7 @@ int main(int argc, char** argv) {
 
     // ========================================================================
     // 1. BLACKWELL GDDR7 GPU COMPUTE PIPELINE:
-    //    128^3 3D Multigrid Poisson Self-Gravity + 3D SPH Gas Shockwaves +
+    //    128^3 3D Multigrid Poisson Self-Gravity + Grid-Based Gas Shockwaves +
     //    1,048,576-Particle Relativistic Integrator & Black Hole Polar Jets!
     // ========================================================================
     constexpr float kDomainSize = 1280.0f; // [-640, +640]^3 around hubPos
@@ -1269,7 +1225,7 @@ int main(int argc, char** argv) {
         gl.glDispatchCompute((activeParticles + 255) / 256, 1, 1);
         gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT_V);
 
-        // Pass A3: Build L0 mass density + Compressible FLIP/SPH polytropic & shock pressure
+        // Pass A3: Build L0 mass density + particle-grid polytropic & shock pressure
         float totalSwarmGm = 6800.0f * curPreset.selfGravityStrength;
         float perParticleGm = totalSwarmGm / static_cast<float>(std::max<uint32_t>(32768, activeParticles));
         float expectedCellCnt = std::max(4.0f, static_cast<float>(activeParticles) / 14000.0f);
@@ -1296,7 +1252,7 @@ int main(int argc, char** argv) {
         restrictLevel(32, kOff64,  kOff32);
         restrictLevel(16, kOff32,  kOff16);
 
-        // Pass B2: Exact all-pairs 1/r open-boundary Green's function on 16^3 (4096x4096 in shared memory!)
+        // Pass B2: All-pairs 1/r open-boundary Green's function on 16^3 (4096x4096 in shared memory!)
         gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER_V, 6, ssboPhiA);
         gl.glUseProgram(progCoarse16);
         gl.glUniform1i(gl.glGetUniformLocation(progCoarse16, "uRhoOffset16"), kOff16);
@@ -1304,7 +1260,7 @@ int main(int argc, char** argv) {
         gl.glDispatchCompute(4096 / 256, 1, 1);
         gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT_V);
 
-        // Pass B3 + B4: Multigrid V-Cycle Prolongation + 3x Damped Jacobi Poisson Relaxation (32^3 -> 64^3 -> 128^3)
+        // Pass B3 + B4: Cascadic Multigrid Prolongation + Damped Jacobi Poisson Relaxation (32^3 -> 64^3 -> 128^3)
         auto solveFineLevel = [&](int fineDim, int rhoOff) {
           int count = fineDim * fineDim * fineDim;
           GLuint groups = static_cast<GLuint>((count + 255) / 256);
@@ -1317,13 +1273,13 @@ int main(int argc, char** argv) {
           gl.glDispatchCompute(groups, 1, 1);
           gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT_V);
 
-          // 3 ping-pong Jacobi steps: B->A, A->B, B->A (always finishes in ssboPhiA!)
+          // Ping-pong Jacobi sweeps, B->A then A->B; an odd count finishes in ssboPhiA
           gl.glUseProgram(progPoissonJacobi);
           gl.glUniform1i(gl.glGetUniformLocation(progPoissonJacobi, "uDim"), fineDim);
           gl.glUniform1i(gl.glGetUniformLocation(progPoissonJacobi, "uRhoOffset"), rhoOff);
           gl.glUniform1f(gl.glGetUniformLocation(progPoissonJacobi, "uCellSize"), kDomainSize / fineDim);
 
-          for (int it = 0; it < 3; ++it) {
+          for (int it = 0; it < poissonSweeps(fineDim); ++it) {
             bool even = (it % 2 == 0);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER_V, 6, even ? ssboPhiB : ssboPhiA);
             gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER_V, 7, even ? ssboPhiA : ssboPhiB);
@@ -1338,7 +1294,23 @@ int main(int argc, char** argv) {
         gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER_V, 6, ssboPhiA);
       }
 
-      // Pass C: Evolve all 1,048,576 particles with N-body + 1PN + Kerr Frame-Drag + Self-Gravity + SPH Shocks + Polar Jets!
+      // Sweep live supernova fronts through the swarm before the particle step
+      for (auto& ring : blastRings) {
+        float r0 = ring.radius;
+        float growth = ring.advance(physDt);
+        gl.glUseProgram(progSupernova);
+        gl.glUniform1i(gl.glGetUniformLocation(progSupernova, "uParticleCount"), static_cast<int>(activeParticles));
+        gl.glUniform3f(gl.glGetUniformLocation(progSupernova, "uBlastCenter"), ring.center.x, ring.center.y, ring.center.z);
+        gl.glUniform1f(gl.glGetUniformLocation(progSupernova, "uBlastRadius"), r0);
+        gl.glUniform1f(gl.glGetUniformLocation(progSupernova, "uGrowthRate"), growth);
+        gl.glDispatchCompute((activeParticles + 255) / 256, 1, 1);
+        gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT_V);
+      }
+      blastRings.erase(std::remove_if(blastRings.begin(), blastRings.end(),
+                                      [](const SupernovaRing& r) { return r.finished(); }),
+                       blastRings.end());
+
+      // Pass C: Evolve all 1,048,576 particles with N-body + 1PN + Kerr Frame-Drag + Self-Gravity + Gas Shocks + Polar Jets!
       gl.glUseProgram(progCompute);
       gl.glUniform1i(gl.glGetUniformLocation(progCompute, "uParticleCount"), static_cast<int>(activeParticles));
       gl.glUniform1i(gl.glGetUniformLocation(progCompute, "uBodyCount"), bCount);
@@ -1509,7 +1481,7 @@ int main(int argc, char** argv) {
       gl.glDrawElementsInstanced(GL_TRIANGLES_V, static_cast<GLsizei>(sphereIdx.size()), GL_UNSIGNED_INT_V, nullptr, bCount);
     }
 
-    // 2C: 1,048,576 Self-Gravitating Relativistic Doppler + 10M K Shock-Heated Plasma Particles
+    // 2C: 1,048,576 Self-Gravitating Relativistic Doppler + Shock-Heated Plasma Particles
     gl.glDepthMask(GL_FALSE_V);
     gl.glEnable(GL_BLEND_V);
     gl.glBlendFunc(GL_ONE_V, GL_ONE_V);
@@ -1620,7 +1592,7 @@ int main(int argc, char** argv) {
                         nvmlSnap.gpuUtilPct, nvmlSnap.powerWatts, nvmlSnap.tempC,
                         nvmlSnap.smClockMHz, nvmlSnap.vramUsedMiB);
         } else {
-          std::snprintf(line4, sizeof(line4), "SELF-GRAV: %s | SPH: %s | KERR: %d",
+          std::snprintf(line4, sizeof(line4), "SELF-GRAV: %s | GAS: %s | KERR: %d",
                         enableSelfGravity ? "ON" : "OFF", enableSphShocks ? "ON" : "OFF", kerrMode);
         }
         hud.drawText(tlX + 16, tlY + 86, line4, 158, 206, 255, 2);
@@ -1635,7 +1607,7 @@ int main(int argc, char** argv) {
         const char* toolTip =
             (activeTool == SandboxTool::SlingBlackHole) ? "ACTIVE: LEFT-DRAG IN SPACE TO AIM + SLING A ROGUE KERR BLACK HOLE! (RIGHT-DRAG ORBITS)" :
             (activeTool == SandboxTool::SlingPulsar)    ? "ACTIVE: LEFT-DRAG IN SPACE TO AIM + SLING A MAGNETAR PULSAR! (RIGHT-DRAG ORBITS)" :
-            (activeTool == SandboxTool::ClickSupernova) ? "ACTIVE: CLICK ANYWHERE IN THE GALAXY TO DETONATE A 12,000,000 K SUPERNOVA!" :
+            (activeTool == SandboxTool::ClickSupernova) ? "ACTIVE: CLICK ANYWHERE IN THE GALAXY TO DETONATE A SUPERNOVA!" :
                                                           "ORBIT MODE: LEFT-DRAG ORBITS 3D CAMERA  |  RIGHT-DRAG ANYTIME TO SLING A BLACK HOLE!";
         hud.drawText(tlX + 16, tlY + 134, toolTip, 255, 214, 130, 1);
 
@@ -1741,7 +1713,7 @@ int main(int argc, char** argv) {
             px += kParts[i].w + 9;
           }
 
-          // ROW 3: Live Blackwell GPU Physics Subsystems (Self-Gravity, SPH Shocks, Kerr Geodesics) & System
+          // ROW 3: Live Blackwell GPU Physics Subsystems (Self-Gravity, Gas Shocks, Kerr Geodesics) & System
           const int ry3 = dockY + 94;
           int rx = dockX + 16;
           auto nextX = [&](int w) { int cur = rx; rx += w + 8; return cur; };

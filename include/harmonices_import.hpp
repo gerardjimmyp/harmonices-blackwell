@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <fstream>
@@ -36,6 +37,7 @@ struct MassiveBody {
   bool isRogue = false;
   float kerrSpin = 0.92f;
   Vec3f spinAxis = {0.0f, 0.16f, 0.987f};
+  bool isGalaxyCore = false; // Set only on the two cores of a dual-galaxy preset
 };
 
 struct BlackwellPreset {
@@ -167,6 +169,88 @@ inline void stepYoshida4_3D(std::vector<MassiveBody>& bodies, double h, double G
   }
 }
 
+// Jacobi sweeps per level of the cascadic multigrid Poisson solver (32^3, 64^3, 128^3 grids). Most of the
+// work is done on the cheap coarse levels. Counts must be odd: the ping-pong has to finish in PhiA.
+constexpr int poissonSweeps(int gridDim) { return gridDim <= 32 ? 41 : (gridDim <= 64 ? 21 : 7); }
+
+// Expanding blast front following the Sedov-Taylor law R = Rmax (t / T)^(2/5) in simulation time.
+// Starts at R = 47, where the gas behind the front moves at about 118 units per time unit.
+struct SupernovaRing {
+  static constexpr float kStartRadius = 47.0f, kMaxRadius = 225.0f, kDuration = 6.0f;
+  Vec3f center;
+  float radius = kStartRadius;
+  float maxRadius = kMaxRadius;
+  float age = kDuration * std::pow(kStartRadius / kMaxRadius, 2.5f);
+
+  // Advances the front and returns the rate g for this step: gas inside the old radius moves outward at
+  // g * r, so it follows r ~ R^(3/4) (post-shock gas moves at 3/4 of the front speed for gamma = 5/3).
+  float advance(float dt) {
+    float r0 = radius;
+    age += dt;
+    radius = std::min(maxRadius, maxRadius * std::pow(age / kDuration, 0.4f));
+    return dt > 0.0f ? (std::pow(radius / r0, 0.75f) - 1.0f) / dt : 0.0f;
+  }
+  bool finished() const { return radius >= maxRadius; }
+};
+
+// Simplified dynamical friction between two galaxy cores: while their stellar haloes overlap, the cores'
+// relative velocity decays exponentially. Stands in for the drag of the star swarm, which exerts no force
+// on the cores. The rate is tuned, not derived from the live star density. Conserves momentum.
+inline void applyCoreDynamicalFriction(std::vector<MassiveBody>& bodies, double h) {
+  constexpr double kRate = 0.01, kHaloRadius = 265.0, kFalloff = 80.0;
+  MassiveBody* a = nullptr;
+  MassiveBody* b = nullptr;
+  for (auto& body : bodies) {
+    if (!body.isGalaxyCore) continue;
+    if (!a) a = &body;
+    else { b = &body; break; }
+  }
+  if (!b) return;
+  double dx = b->px - a->px, dy = b->py - a->py, dz = b->pz - a->pz;
+  double r = std::sqrt(dx * dx + dy * dy + dz * dz);
+  double overlap = r < kHaloRadius ? 1.0 : std::exp(-(r - kHaloRadius) / kFalloff);
+  double k = std::expm1(-kRate * overlap * h);
+  double wx = b->vx - a->vx, wy = b->vy - a->vy, wz = b->vz - a->vz;
+  double fa = b->mass / (a->mass + b->mass), fb = 1.0 - fa;
+  a->vx -= fa * k * wx; a->vy -= fa * k * wy; a->vz -= fa * k * wz;
+  b->vx += fb * k * wx; b->vy += fb * k * wy; b->vz += fb * k * wz;
+}
+
+// Merges at most one touching pair that includes a black hole. Returns true and the merged position if it
+// did; call until it returns false. Outside dual-galaxy presets only pairs involving a rogue can merge.
+inline bool mergeOneBlackHolePair(std::vector<MassiveBody>& bodies, bool dualGalaxy, Vec3f& mergedPos) {
+  for (size_t i = 0; i < bodies.size(); ++i) {
+    for (size_t j = i + 1; j < bodies.size(); ++j) {
+      MassiveBody& a = bodies[i];
+      const MassiveBody& b = bodies[j];
+      if (!a.isBlackHole && !b.isBlackHole) continue;
+      if (!a.isRogue && !b.isRogue && !dualGalaxy) continue;
+      double dx = b.px - a.px, dy = b.py - a.py, dz = b.pz - a.pz;
+      if (std::sqrt(dx * dx + dy * dy + dz * dz) >= (a.radius + b.radius) * 0.72) continue;
+
+      double m1 = a.mass, m2 = b.mass, mt = m1 + m2;
+      a.px = (m1 * a.px + m2 * b.px) / mt;
+      a.py = (m1 * a.py + m2 * b.py) / mt;
+      a.pz = (m1 * a.pz + m2 * b.pz) / mt;
+      a.vx = (m1 * a.vx + m2 * b.vx) / mt;
+      a.vy = (m1 * a.vy + m2 * b.vy) / mt;
+      a.vz = (m1 * a.vz + m2 * b.vz) / mt;
+      a.mass = std::min(65000.0, mt);
+      a.radius = std::min(28.0f, std::cbrt(static_cast<float>(mt / 1000.0)) * 6.8f);
+      a.isBlackHole = true;
+      a.isPulsar = false;
+      a.isRogue = a.isRogue && b.isRogue;
+      a.isGalaxyCore = a.isGalaxyCore || b.isGalaxyCore;
+      a.kerrSpin = 0.95f;
+      a.pulseGlow = 2.5f;
+      mergedPos = {static_cast<float>(a.px), static_cast<float>(a.py), static_cast<float>(a.pz)};
+      bodies.erase(bodies.begin() + static_cast<std::ptrdiff_t>(j));
+      return true;
+    }
+  }
+  return false;
+}
+
 inline std::vector<BlackwellPreset> buildBlackwellPresets() {
   std::vector<BlackwellPreset> out;
 
@@ -216,7 +300,7 @@ inline std::vector<BlackwellPreset> buildBlackwellPresets() {
     p.selfGravityStrength = 1.35f;
     p.sphPressureStrength = 1.15f;
 
-    // Galaxy A Core (Sagittarius A* SMBH) and Galaxy B Core (Andromeda M31* SMBH) on prograde tidal inspiral!
+    // Galaxy A Core (Sagittarius A* SMBH) and Galaxy B Core (Andromeda M31* SMBH) on a bound, decaying orbit.
     MassiveBody sgrA{"Sagittarius A* SMBH", 0, 14500.0, 15.0f, -215.0, -95.0, 28.0, 5.2, 13.5, -1.4, 0, -12};
     sgrA.isBlackHole = true;
     sgrA.kerrSpin = 0.88f;
@@ -227,6 +311,19 @@ inline std::vector<BlackwellPreset> buildBlackwellPresets() {
     m31.kerrSpin = 0.91f;
     m31.spinAxis = {-0.24f, 0.22f, 0.94f};
 
+    sgrA.isGalaxyCore = m31.isGalaxyCore = true;
+
+    // Keep the approach direction but rescale the relative speed to 0.65 of circular, so the pair is bound.
+    {
+      double M = sgrA.mass + m31.mass;
+      double dx = m31.px - sgrA.px, dy = m31.py - sgrA.py, dz = m31.pz - sgrA.pz;
+      double wx = m31.vx - sgrA.vx, wy = m31.vy - sgrA.vy, wz = m31.vz - sgrA.vz;
+      double r = std::sqrt(dx * dx + dy * dy + dz * dz);
+      double k = 0.65 * std::sqrt(M / r) / std::sqrt(wx * wx + wy * wy + wz * wz);
+      double fa = m31.mass / M, fb = sgrA.mass / M;
+      sgrA.vx = -fa * k * wx; sgrA.vy = -fa * k * wy; sgrA.vz = -fa * k * wz;
+      m31.vx = fb * k * wx; m31.vy = fb * k * wy; m31.vz = fb * k * wz;
+    }
     p.bodies.push_back(sgrA);
     p.bodies.push_back(m31);
 

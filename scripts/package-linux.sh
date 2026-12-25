@@ -30,7 +30,7 @@ cat > "${APPDIR}/blackwell-cosmos.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=Blackwell Cosmos v2.0
-Comment=1M-Particle Self-Gravitating SPH & Kerr Black Hole Geodesic GPU Studio
+Comment=1M-Particle Self-Gravitating Gas & Kerr Black Hole Geodesic GPU Studio
 Exec=blackwell-cosmos
 Icon=blackwell-cosmos
 Categories=Science;Astronomy;Graphics;

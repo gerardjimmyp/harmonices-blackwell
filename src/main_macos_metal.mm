@@ -181,7 +181,7 @@ struct LevelParamsMtl {
 
 struct BlastParamsMtl {
   float centerRad[4];
-  float velCount[4];
+  float growthCount[4];
 };
 
 struct CameraUniformsMtl {
@@ -191,12 +191,6 @@ struct CameraUniformsMtl {
   float hubBodyCount[4];
   float viewportOpts[4];
   float postOpts[4];
-};
-
-struct SupernovaRing {
-  Vec3f center;
-  float radius = 10.0f;
-  float maxRadius = 225.0f;
 };
 
 } // namespace
@@ -502,7 +496,6 @@ int main(int argc, char** argv) {
     Mat4 invViewProj = mat4Identity();
     int hoverBtnId = -1, pressedBtnId = -1, rogueCounter = 1;
     double lastMouseX = 0, lastMouseY = 0;
-    std::vector<BlastParamsMtl> pendingBlasts;
 
     enum UiActionId : int {
       BTN_TOGGLE_HUD = 1, BTN_PLAY_PAUSE = 2,
@@ -518,9 +511,7 @@ int main(int argc, char** argv) {
     bool running = true;
 
     auto detonateSupernovaAt = [&](Vec3f bp, bool spawnRemnant) {
-      BlastParamsMtl bl{{bp.x, bp.y, bp.z, 215.0f}, {118.0f, static_cast<float>(activeParticles), 0, 0}};
-      pendingBlasts.push_back(bl);
-      blastRings.push_back({bp, 10.0f, 225.0f});
+      blastRings.push_back(SupernovaRing{bp});
       synth.triggerSupernovaBoom(std::clamp((bp.x - hubPos.x) / 320.0f, -0.75f, 0.75f));
       if (spawnRemnant && bodies.size() < kMaxBodies - 1) {
         MassiveBody rem{"Remnant Pulsar #" + std::to_string(rogueCounter++), 0, 2600.0, 5.8f, bp.x, bp.y, bp.z, 0, 0, 4.0, 2, 12};
@@ -715,11 +706,15 @@ int main(int argc, char** argv) {
         if (!paused) {
           if (autoSpin) camYaw += rawDt * 0.11f;
           simTime += physDt;
-          for (int s = 0; s < 8; ++s) stepYoshida4_3D(bodies, physDt / 8.0, 1.0, curPreset.softening);
-
-          for (auto& ring : blastRings) ring.radius += rawDt * 210.0f;
-          blastRings.erase(std::remove_if(blastRings.begin(), blastRings.end(),
-                                          [](const SupernovaRing& r){ return r.radius > r.maxRadius; }), blastRings.end());
+          for (int s = 0; s < 8; ++s) {
+            stepYoshida4_3D(bodies, physDt / 8.0, 1.0, curPreset.softening);
+            if (curPreset.dualGalaxyCollision) applyCoreDynamicalFriction(bodies, physDt / 8.0);
+          }
+          Vec3f mergedPos;
+          while (mergeOneBlackHolePair(bodies, curPreset.dualGalaxyCollision, mergedPos)) {
+            detonateSupernovaAt(mergedPos, false);
+            uiDirty = true;
+          }
 
           if (!bodies.empty()) {
             double hx = bodies[0].px, hy = bodies[0].py, hz = bodies[0].pz;
@@ -778,7 +773,7 @@ int main(int argc, char** argv) {
 
         id<MTLCommandBuffer> cmd = [queue commandBuffer];
 
-        // 1. METAL 3 COMPUTE PIPELINE (Self-Gravity + SPH Gas Shocks + 1M Relativistic Particles)
+        // 1. METAL 3 COMPUTE PIPELINE (Self-Gravity + Gas Shocks + 1M Relativistic Particles)
         constexpr float kDomainSize = 1280.0f;
         constexpr float kCellSize = kDomainSize / kGridDim;
         constexpr float kInvCellSize = 1.0f / kCellSize;
@@ -797,18 +792,6 @@ int main(int argc, char** argv) {
         simP.scales[3] = static_cast<float>(simTime);
         simP.extra[0] = static_cast<float>(curPreset.softening * curPreset.softening + 4.0);
         simP.extra[1] = kCellSize; simP.extra[2] = ptScale; simP.extra[3] = densityGain;
-
-        while (!pendingBlasts.empty()) {
-          BlastParamsMtl bl = pendingBlasts.back();
-          pendingBlasts.pop_back();
-          id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
-          [ce setComputePipelineState:psoSupernova];
-          [ce setBuffer:bufPos offset:0 atIndex:0];
-          [ce setBuffer:bufVel offset:0 atIndex:1];
-          [ce setBytes:&bl length:sizeof(bl) atIndex:2];
-          [ce dispatchThreadgroups:MTLSizeMake((activeParticles + 255) / 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-          [ce endEncoding];
-        }
 
         if (!paused) {
           id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
@@ -869,7 +852,7 @@ int main(int argc, char** argv) {
               [ce setComputePipelineState:psoJacobi];
               [ce setBuffer:bufRhoPyr offset:0 atIndex:0];
               [ce setBytes:&lp length:sizeof(lp) atIndex:3];
-              for (int it = 0; it < 3; ++it) {
+              for (int it = 0; it < poissonSweeps(fDim); ++it) {
                 bool even = (it % 2 == 0);
                 [ce setBuffer:(even ? bufPhiB : bufPhiA) offset:0 atIndex:1];
                 [ce setBuffer:(even ? bufPhiA : bufPhiB) offset:0 atIndex:2];
@@ -880,6 +863,22 @@ int main(int argc, char** argv) {
             solveFine(64,  kOff64);
             solveFine(128, kOff128);
           }
+
+          // Sweep live supernova fronts through the swarm before the particle step
+          for (auto& ring : blastRings) {
+            float r0 = ring.radius;
+            float growth = ring.advance(physDt);
+            BlastParamsMtl bl{{ring.center.x, ring.center.y, ring.center.z, r0},
+                              {growth, static_cast<float>(activeParticles), 0, 0}};
+            [ce setComputePipelineState:psoSupernova];
+            [ce setBuffer:bufPos offset:0 atIndex:0];
+            [ce setBuffer:bufVel offset:0 atIndex:1];
+            [ce setBytes:&bl length:sizeof(bl) atIndex:2];
+            disp(activeParticles);
+          }
+          blastRings.erase(std::remove_if(blastRings.begin(), blastRings.end(),
+                                          [](const SupernovaRing& r) { return r.finished(); }),
+                           blastRings.end());
 
           [ce setComputePipelineState:psoStep];
           [ce setBuffer:bufPos offset:0 atIndex:0];
