@@ -2,6 +2,7 @@
 // Native 48 kHz Stereo Float32 Polyphonic Keplerian Synthesizer + Virial Tidal Drone
 // Streams directly to Linux PipeWire (/usr/bin/pw-cat) on a dedicated background thread.
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <csignal>
@@ -29,6 +30,7 @@ class PipeWireSynthesizer {
 
   void start() {
     if (running_.load()) return;
+    stop(); // Joins a worker that ended on its own because pw-cat went away
     std::signal(SIGPIPE, SIG_IGN);
     pipe_ = popen("pw-cat --playback --raw --rate 48000 --channels 2 --format f32 --latency 40ms - 2>/dev/null", "w");
     if (!pipe_) return;
@@ -37,7 +39,7 @@ class PipeWireSynthesizer {
   }
 
   void stop() {
-    if (!running_.exchange(false)) return;
+    running_.store(false);
     if (worker_.joinable()) worker_.join();
     if (pipe_) {
       pclose(pipe_);
@@ -190,11 +192,10 @@ class PipeWireSynthesizer {
 
       if (pipe_) {
         size_t written = std::fwrite(buf.data(), sizeof(float) * 2, kChunkFrames, pipe_);
-        if (written == 0) {
-          running_.store(false);
+        if (written < static_cast<size_t>(kChunkFrames) || std::fflush(pipe_) != 0) {
+          running_.store(false); // pw-cat is missing or has died: stay silent
           break;
         }
-        std::fflush(pipe_);
       }
     }
   }

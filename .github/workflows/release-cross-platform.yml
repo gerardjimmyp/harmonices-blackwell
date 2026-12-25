@@ -14,6 +14,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build Apple Metal 3 .app & .dmg
         run: bash scripts/package-macos-dmg.sh
+      - name: Check that every Metal shader and pipeline compiles
+        timeout-minutes: 3
+        run: dist/BlackwellCosmos.app/Contents/MacOS/BlackwellCosmos --check-shaders
       - uses: actions/upload-artifact@v4
         with:
           name: BlackwellCosmos-macOS-AppleSilicon-arm64-DMG

@@ -25,6 +25,7 @@ struct SimParams {
   uint4  counts;         // x = particleCount, y = bodyCount, z = enableSelfGrav, w = enableSphShocks
   float4 scales;         // x = particleMass, y = pressureScale, z = expectedCellCount, w = simTime
   float4 extra;          // x = softening2, y = cellSize (10.0), z = pointScale, w = densityGain
+  float4 display;        // x = pixels per point (2 on Retina)
 };
 
 struct LevelParams {
@@ -45,6 +46,13 @@ struct CameraUniforms {
   float4   viewportOpts; // xy = viewportWH, z = showGrid, w = kerrMode
   float4   postOpts;     // xy = blurStep, z = bloomStrength, w = exposure
 };
+
+// Must match the C++ side in main_macos_metal.mm
+static_assert(sizeof(GpuBody) == 64, "GpuBody layout");
+static_assert(sizeof(SimParams) == 96, "SimParams layout");
+static_assert(sizeof(LevelParams) == 32, "LevelParams layout");
+static_assert(sizeof(BlastParams) == 32, "BlastParams layout");
+static_assert(sizeof(CameraUniforms) == 192, "CameraUniforms layout");
 
 // ============================================================================
 // 1. METAL COMPUTE KERNELS
@@ -802,7 +810,7 @@ vertex ParticleOut vsParticles(
   float temp = clamp(v.w, 0.0f, 4.0f);
   bool isJet = abs(p.w) > 1.5f;
   float sizeBoost = isJet ? 1.45f : (1.0f + clamp(temp - 1.0f, 0.0f, 2.5f) * 0.25f);
-  out.ptSize = clamp((sim.extra.z * sizeBoost) / max(32.0f, clip.w), 1.2f, 5.4f);
+  out.ptSize = clamp((sim.extra.z * sizeBoost) / max(32.0f, clip.w), 1.2f, 5.4f) * sim.display.x;
 
   float3 viewDir = normalize(p.xyz - cam.camEyeTime.xyz);
   float doppler = clamp(-dot(normalize(v.xyz + float3(1e-4f)), viewDir), -1.0f, 1.0f);
@@ -836,6 +844,7 @@ struct SphereVert {
   packed_float3 pos;
   packed_float3 normal;
 };
+static_assert(sizeof(SphereVert) == 24, "SphereVert layout");
 
 struct SphereOut {
   float4 pos [[position]];
@@ -912,6 +921,7 @@ struct RibbonInst {
   float4 p1Glow;
   float4 color;
 };
+static_assert(sizeof(RibbonInst) == 48, "RibbonInst layout");
 
 struct RibbonOut {
   float4 pos [[position]];
@@ -1013,6 +1023,14 @@ fragment float4 fsComposite(
   float3 x = (hdr + bloom * cam.postOpts.z) * cam.postOpts.w * vig;
   float3 mapped = clamp((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), float3(0.0f), float3(1.0f));
   return float4(pow(max(float3(0.0f), mapped), float3(1.0f / 2.2f)), 1.0f);
+}
+
+// Copies the point-resolution background into the full-resolution HDR target
+fragment float4 fsCopy(
+    FullscreenOut in [[stage_in]],
+    texture2d<float> srcTex [[texture(0)]],
+    sampler linSamp [[sampler(0)]]) {
+  return srcTex.sample(linSamp, in.uv);
 }
 
 fragment float4 fsHudOverlay(

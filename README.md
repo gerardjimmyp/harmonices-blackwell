@@ -11,7 +11,7 @@
 3. **3D Compressible Gas & Shock Heating (`GAS SHOCK:ON`):**
    Grid-based (particle-in-cell style) gas with polytropic $\gamma = 5/3$ pressure and Von Neumann–Richtmyer artificial viscosity where the flow compresses ($\nabla \cdot \vec{u} < 0$). Shocked gas glows cyan to violet; temperature is a unitless visual scale, not kelvin.
 4. **Interactive Sandbox Weapons & 48 kHz Polyphonic Audio:**
-   Click-and-drag in 3D space (with live 52-step curved trajectory preview) to sling **Rogue Spinning Kerr Black Holes** or **Magnetar Pulsars**, or detonate **supernovae** whose blast front follows the Sedov–Taylor law $R \propto t^{2/5}$, paired with 48 kHz stereo Keplerian modal chimes, gravitational-wave chirps, and shock booms (CoreAudio on macOS, WinMM on Windows, PipeWire on Linux).
+   Click-and-drag in 3D space (with live 52-step curved trajectory preview) to sling **Rogue Spinning Kerr Black Holes** or **Magnetar Pulsars**, or detonate **supernovae** whose blast front follows the Sedov–Taylor law $R \propto t^{2/5}$, paired with 48 kHz stereo gravitational-wave chirps and shock booms (CoreAudio on macOS, WinMM on Windows, PipeWire on Linux), plus Keplerian modal chimes.
 
 ---
 
@@ -27,10 +27,15 @@ open dist/BlackwellCosmos.app
 ```
 *(When sharing an unsigned `.dmg` with another Mac user, have them run `xattr -cr /Applications/BlackwellCosmos.app` before first launch. **Right-Click → Open** also works on macOS 14 and earlier.)*
 
+On Retina displays, particles, bodies and trails render at full resolution; the ray-traced background stays at one pixel per point to keep it fast. Options for the app binary (`BlackwellCosmos.app/Contents/MacOS/BlackwellCosmos`): `--no-retina` turns full resolution off, and `--check-shaders` compiles every GPU pipeline and exits.
+
 ### 2. Linux (`x86_64` — NVIDIA RTX / AMD / Intel)
 ```bash
 # Quick local build & launch:
 make && ./bin/blackwell-cosmos
+
+# Record a 4K, 60 fps video without the on-screen controls (needs ffmpeg; no sound):
+./bin/blackwell-cosmos --preset 2 --record merger.mp4 --seconds 20 --size 3840x2160
 
 # Bare-metal NVIDIA CUDA 13.0 PTX silicon benchmark:
 ./bin/blackwell-cosmos --benchmark
@@ -38,6 +43,8 @@ make && ./bin/blackwell-cosmos
 # Build redistributable portable Linux bundle (dist/BlackwellCosmos-v2.0.0-Linux-x86_64.tar.gz):
 bash scripts/package-linux.sh
 ```
+
+Options, file sizes, sound and troubleshooting for recording: [docs/recording-video.md](docs/recording-video.md). `make test` runs the physics, import, audio and recording checks.
 
 ### 3. Windows 10 / 11 (`x64` — Native Win32 + OpenGL 4.6 `.exe`)
 ```powershell

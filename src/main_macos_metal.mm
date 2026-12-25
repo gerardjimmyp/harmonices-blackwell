@@ -7,6 +7,7 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include "app_options.hpp"
 #include "bitmap_hud.hpp"
 #include "harmonices_import.hpp"
 #include "metal_blackwell_shaders.hpp"
@@ -138,6 +139,8 @@ Vec3f unprojectScreenToPlaneZ(int mx, int my, int winW, int winH,
           planeZ};
 }
 
+constexpr size_t kSphereVertBytes = 24; // SphereVert in the shaders
+
 void buildSphereMesh(std::vector<float>& verts, std::vector<uint32_t>& indices, int stacks, int slices) {
   constexpr float kPi = 3.14159265359f;
   for (int i = 0; i <= stacks; ++i) {
@@ -147,7 +150,9 @@ void buildSphereMesh(std::vector<float>& verts, std::vector<uint32_t>& indices, 
       float x = std::sin(phi) * std::cos(theta);
       float y = std::sin(phi) * std::sin(theta);
       float z = std::cos(phi);
-      verts.insert(verts.end(), {x, y, z, x, y, z});
+      const float vert[] = {x, y, z, x, y, z}; // Position, normal
+      static_assert(sizeof(vert) == kSphereVertBytes);
+      verts.insert(verts.end(), std::begin(vert), std::end(vert));
     }
   }
   for (int i = 0; i < stacks; ++i) {
@@ -172,6 +177,7 @@ struct SimParamsMtl {
   uint32_t counts[4];
   float scales[4];
   float extra[4];
+  float display[4];
 };
 
 struct LevelParamsMtl {
@@ -192,6 +198,15 @@ struct CameraUniformsMtl {
   float viewportOpts[4];
   float postOpts[4];
 };
+
+// Sizes of the structs shared with the Metal shaders, which assert the same values
+constexpr size_t kGpuBodyBytes = 64, kRibbonBytes = 48;
+constexpr size_t kGpuBodyFloats = kGpuBodyBytes / sizeof(float), kRibbonFloats = kRibbonBytes / sizeof(float);
+static_assert(sizeof(SimParamsMtl) == 96);
+static_assert(sizeof(LevelParamsMtl) == 32);
+static_assert(sizeof(BlastParamsMtl) == 32);
+static_assert(sizeof(CameraUniformsMtl) == 192);
+static_assert(kGpuBodyFloats == 16 && kRibbonFloats == 12);
 
 } // namespace
 
@@ -216,21 +231,17 @@ struct CameraUniformsMtl {
 
 int main(int argc, char** argv) {
   @autoreleasepool {
-    std::string importArg;
-    uint32_t activeParticles = 1048576;
-    int cliPresetOneBased = 1;
+    CommonOptions options;
+    bool checkShadersOnly = false; // Build every GPU pipeline, then exit without opening a window
+    bool useRetina = true;
 
     for (int i = 1; i < argc; ++i) {
+      if (parseCommonOption(argc, argv, i, options)) continue;
       std::string a = argv[i];
-      if ((a == "--import" || a == "-i") && i + 1 < argc) importArg = argv[++i];
-      else if (a == "--particles" && i + 1 < argc)
-        activeParticles = std::clamp<uint32_t>(std::atoi(argv[++i]), 16384, kMaxGpuParticles);
-      else if (a == "--preset" && i + 1 < argc)
-        cliPresetOneBased = std::max(1, std::atoi(argv[++i]));
+      if (a == "--check-shaders") checkShadersOnly = true;
+      else if (a == "--no-retina") useRetina = false;
     }
-
-    [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    uint32_t activeParticles = options.particles;
 
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) {
@@ -243,23 +254,6 @@ int main(int argc, char** argv) {
     std::printf("BLACKWELL COSMOS v2.0 (Apple Metal 3) initialized on: %s (%llu MiB Unified Memory)\n",
                 gpuName.c_str(), static_cast<unsigned long long>(unifiedMaxMiB));
 
-    int winW = 1560, winH = 920;
-    NSRect rect = NSMakeRect(60, 60, winW, winH);
-    NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
-                              NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
-    NSWindow* window = [[NSWindow alloc] initWithContentRect:rect
-                                                   styleMask:style
-                                                     backing:NSBackingStoreBuffered
-                                                       defer:NO];
-    [window setTitle:@"BLACKWELL COSMOS v2.0 — Native Apple Silicon Metal 3 Astrophysics Studio"];
-    [window setAcceptsMouseMovedEvents:YES];
-
-    CosmosMetalView* view = [[CosmosMetalView alloc] initWithFrame:rect];
-    view.metalLayer.device = device;
-    [window setContentView:view];
-    [window makeKeyAndOrderFront:nil];
-    [NSApp activateIgnoringOtherApps:YES];
-
     // Compile Metal 3 Shader Library from source at startup
     NSError* err = nil;
     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
@@ -271,8 +265,18 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    auto makeCompute = [&](NSString* fnName) -> id<MTLComputePipelineState> {
+    int pipelineCount = 0;
+    auto getFunction = [&](NSString* fnName) -> id<MTLFunction> {
       id<MTLFunction> fn = [lib newFunctionWithName:fnName];
+      if (!fn) {
+        std::fprintf(stderr, "Metal shader function not found: %s\n", [fnName UTF8String]);
+        std::exit(1);
+      }
+      return fn;
+    };
+
+    auto makeCompute = [&](NSString* fnName) -> id<MTLComputePipelineState> {
+      id<MTLFunction> fn = getFunction(fnName);
       NSError* pErr = nil;
       id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&pErr];
       if (!pso) {
@@ -280,6 +284,7 @@ int main(int argc, char** argv) {
                      [fnName UTF8String], [[pErr localizedDescription] UTF8String]);
         std::exit(1);
       }
+      ++pipelineCount;
       return pso;
     };
 
@@ -296,8 +301,8 @@ int main(int argc, char** argv) {
     auto makeRender = [&](NSString* vs, NSString* fs, MTLPixelFormat colorFmt,
                           MTLPixelFormat depthFmt, int blendMode) -> id<MTLRenderPipelineState> {
       MTLRenderPipelineDescriptor* rd = [[MTLRenderPipelineDescriptor alloc] init];
-      rd.vertexFunction = [lib newFunctionWithName:vs];
-      rd.fragmentFunction = [lib newFunctionWithName:fs];
+      rd.vertexFunction = getFunction(vs);
+      rd.fragmentFunction = getFunction(fs);
       rd.colorAttachments[0].pixelFormat = colorFmt;
       rd.depthAttachmentPixelFormat = depthFmt;
       if (blendMode == 1) { // Additive HDR
@@ -316,19 +321,49 @@ int main(int argc, char** argv) {
       NSError* rErr = nil;
       id<MTLRenderPipelineState> rpso = [device newRenderPipelineStateWithDescriptor:rd error:&rErr];
       if (!rpso) {
-        std::fprintf(stderr, "Metal render pipeline error: %s\n", [[rErr localizedDescription] UTF8String]);
+        std::fprintf(stderr, "Metal render pipeline error [%s + %s]: %s\n",
+                     [vs UTF8String], [fs UTF8String], [[rErr localizedDescription] UTF8String]);
         std::exit(1);
       }
+      ++pipelineCount;
       return rpso;
     };
 
-    auto rpsoBg        = makeRender(@"vsFullscreen", @"fsKerrSpacetimeBg", MTLPixelFormatRGBA16Float, MTLPixelFormatDepth32Float, 0);
+    auto rpsoBg        = makeRender(@"vsFullscreen", @"fsKerrSpacetimeBg", MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid, 0);
+    auto rpsoCopy      = makeRender(@"vsFullscreen", @"fsCopy",            MTLPixelFormatRGBA16Float, MTLPixelFormatDepth32Float, 0);
     auto rpsoSphere    = makeRender(@"vsSphere",     @"fsSphere",          MTLPixelFormatRGBA16Float, MTLPixelFormatDepth32Float, 0);
     auto rpsoParticles = makeRender(@"vsParticles",  @"fsParticles",       MTLPixelFormatRGBA16Float, MTLPixelFormatDepth32Float, 1);
     auto rpsoRibbon    = makeRender(@"vsRibbon",     @"fsRibbon",          MTLPixelFormatRGBA16Float, MTLPixelFormatDepth32Float, 1);
     auto rpsoBloom     = makeRender(@"vsFullscreen", @"fsBloomBlur",       MTLPixelFormatRGBA16Float, MTLPixelFormatInvalid,      0);
     auto rpsoComposite = makeRender(@"vsFullscreen", @"fsComposite",       MTLPixelFormatBGRA8Unorm,  MTLPixelFormatInvalid,      0);
     auto rpsoHud       = makeRender(@"vsFullscreen", @"fsHudOverlay",      MTLPixelFormatBGRA8Unorm,  MTLPixelFormatInvalid,      2);
+
+    if (checkShadersOnly) {
+      std::printf("Metal shader check passed: %d pipelines built.\n", pipelineCount);
+      return 0;
+    }
+
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [NSApp finishLaunching]; // This app runs its own event loop instead of [NSApp run]
+
+    int winW = 1560, winH = 920;
+    NSRect rect = NSMakeRect(60, 60, winW, winH);
+    NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                              NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+    NSWindow* window = [[NSWindow alloc] initWithContentRect:rect
+                                                   styleMask:style
+                                                     backing:NSBackingStoreBuffered
+                                                       defer:NO];
+    [window setTitle:@"BLACKWELL COSMOS v2.0 — Native Apple Silicon Metal 3 Astrophysics Studio"];
+    [window setAcceptsMouseMovedEvents:YES];
+    [window setReleasedWhenClosed:NO];
+
+    CosmosMetalView* view = [[CosmosMetalView alloc] initWithFrame:rect];
+    view.metalLayer.device = device;
+    [window setContentView:view];
+    [window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
 
     MTLDepthStencilDescriptor* ddWrite = [[MTLDepthStencilDescriptor alloc] init];
     ddWrite.depthCompareFunction = MTLCompareFunctionLess;
@@ -358,13 +393,13 @@ int main(int argc, char** argv) {
     // Allocate Unified Memory buffers (MTLResourceStorageModeShared on Apple Silicon M1-M5!)
     id<MTLBuffer> bufPos       = [device newBufferWithLength:kMaxGpuParticles * 16 options:MTLResourceStorageModeShared];
     id<MTLBuffer> bufVel       = [device newBufferWithLength:kMaxGpuParticles * 16 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bufBodies    = [device newBufferWithLength:kMaxBodies * 64 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bufBodies    = [device newBufferWithLength:kMaxBodies * kGpuBodyBytes options:MTLResourceStorageModeShared];
     id<MTLBuffer> bufGridAccum = [device newBufferWithLength:static_cast<size_t>(kGridVoxels) * 16 options:MTLResourceStorageModePrivate];
     id<MTLBuffer> bufGridFluid = [device newBufferWithLength:static_cast<size_t>(kGridVoxels) * 16 options:MTLResourceStorageModePrivate];
     id<MTLBuffer> bufRhoPyr    = [device newBufferWithLength:static_cast<size_t>(kRhoPyramidFloats) * 4 options:MTLResourceStorageModePrivate];
     id<MTLBuffer> bufPhiA      = [device newBufferWithLength:static_cast<size_t>(kGridVoxels) * 4 options:MTLResourceStorageModePrivate];
     id<MTLBuffer> bufPhiB      = [device newBufferWithLength:static_cast<size_t>(kGridVoxels) * 4 options:MTLResourceStorageModePrivate];
-    id<MTLBuffer> bufRibbons   = [device newBufferWithLength:kMaxRibbons * 48 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bufRibbons   = [device newBufferWithLength:kMaxRibbons * kRibbonBytes options:MTLResourceStorageModeShared];
 
     std::vector<float> sphereVerts;
     std::vector<uint32_t> sphereIdx;
@@ -373,15 +408,18 @@ int main(int argc, char** argv) {
     id<MTLBuffer> bufSphereI = [device newBufferWithBytes:sphereIdx.data() length:sphereIdx.size() * 4 options:MTLResourceStorageModeShared];
 
     BitmapHudBuffer hud(winW, winH);
-    id<MTLTexture> texHdr = nil, texDepth = nil, texBloomA = nil, texBloomB = nil, texHud = nil;
-    int fboW = 0, fboH = 0;
+    id<MTLTexture> texHdr = nil, texDepth = nil, texBloomA = nil, texBloomB = nil, texHud = nil, texBg = nil;
+    int fboW = 0, fboH = 0;    // Points: HUD, mouse, aspect ratio, ray-traced background
+    float displayScale = 0.0f; // Pixels per point (2 on Retina displays)
     bool uiDirty = true;
 
-    auto ensureTargets = [&](int w, int h) {
+    auto ensureTargets = [&](int w, int h, float scale) {
       w = std::max(64, w); h = std::max(64, h);
-      if (w == fboW && h == fboH && texHdr != nil) return;
-      fboW = w; fboH = h;
-      view.metalLayer.drawableSize = CGSizeMake(fboW, fboH);
+      if (w == fboW && h == fboH && scale == displayScale && texHdr != nil) return;
+      fboW = w; fboH = h; displayScale = scale;
+      const int pixW = static_cast<int>(fboW * scale), pixH = static_cast<int>(fboH * scale);
+      view.metalLayer.contentsScale = scale;
+      view.metalLayer.drawableSize = CGSizeMake(pixW, pixH);
       hud.resize(fboW, fboH);
       uiDirty = true;
 
@@ -394,10 +432,11 @@ int main(int argc, char** argv) {
         return [device newTextureWithDescriptor:td];
       };
       MTLTextureUsage rtSample = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-      texHdr    = mkTex(MTLPixelFormatRGBA16Float, fboW, fboH, rtSample);
-      texDepth  = mkTex(MTLPixelFormatDepth32Float, fboW, fboH, MTLTextureUsageRenderTarget);
-      texBloomA = mkTex(MTLPixelFormatRGBA16Float, std::max(32, fboW / 2), std::max(32, fboH / 2), rtSample);
-      texBloomB = mkTex(MTLPixelFormatRGBA16Float, std::max(32, fboW / 2), std::max(32, fboH / 2), rtSample);
+      texBg     = mkTex(MTLPixelFormatRGBA16Float, fboW, fboH, rtSample);
+      texHdr    = mkTex(MTLPixelFormatRGBA16Float, pixW, pixH, rtSample);
+      texDepth  = mkTex(MTLPixelFormatDepth32Float, pixW, pixH, MTLTextureUsageRenderTarget);
+      texBloomA = mkTex(MTLPixelFormatRGBA16Float, std::max(32, pixW / 2), std::max(32, pixH / 2), rtSample);
+      texBloomB = mkTex(MTLPixelFormatRGBA16Float, std::max(32, pixW / 2), std::max(32, pixH / 2), rtSample);
       texHud    = mkTex(MTLPixelFormatRGBA8Unorm, fboW, fboH, MTLTextureUsageShaderRead);
     };
 
@@ -405,11 +444,13 @@ int main(int argc, char** argv) {
     synth.start();
 
     std::vector<BlackwellPreset> presets = buildBlackwellPresets();
-    if (!importArg.empty()) {
+    if (!options.importArg.empty()) {
       BlackwellPreset imp;
-      if (importHarmonicesUniverse(importArg, imp)) presets.insert(presets.begin(), imp);
+      std::string error;
+      if (importHarmonicesUniverse(options.importArg, imp, &error)) presets.insert(presets.begin(), imp);
+      else std::fprintf(stderr, "Warning: --import failed: %s. Starting with the built-in worlds.\n", error.c_str());
     }
-    int presetIdx = std::clamp(cliPresetOneBased - 1, 0, static_cast<int>(presets.size()) - 1);
+    int presetIdx = std::clamp(options.presetOneBased - 1, 0, static_cast<int>(presets.size()) - 1);
     std::vector<MassiveBody> bodies;
     std::vector<SupernovaRing> blastRings;
 
@@ -597,16 +638,56 @@ int main(int argc, char** argv) {
     float displayFps = 120.0f, displayMs = 8.3f;
     double simTime = 0.0;
 
-    while (running && [window isVisible]) {
+    // The CPU rewrites the body, ribbon, HUD and (when re-seeding) particle data that a frame reads, so each
+    // frame waits for the previous one to finish on the GPU first.
+    id<MTLCommandBuffer> lastCmd = nil;
+    bool gpuErrorReported = false;
+    auto finishLastFrame = [&]() {
+      if (!lastCmd) return;
+      [lastCmd waitUntilCompleted];
+      if (lastCmd.status == MTLCommandBufferStatusError && !gpuErrorReported) {
+        gpuErrorReported = true;
+        std::fprintf(stderr, "Metal GPU error: %s\n", [[lastCmd.error localizedDescription] UTF8String]);
+      }
+      lastCmd = nil;
+    };
+
+    // Kept apart from `running`, which C++ lambdas hold by reference: a block would move the variable.
+    __block bool windowClosed = false;
+    id closeObserver = [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification
+                                                                         object:window
+                                                                          queue:nil
+                                                                     usingBlock:^(NSNotification*) { windowClosed = true; }];
+    auto isHidden = [&] { return [window isMiniaturized] || [NSApp isHidden]; };
+
+    while (running && !windowClosed) {
       @autoreleasepool {
+        finishLastFrame(); // Before input: buttons can re-seed the particles
         NSEvent* ev = nil;
         while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                        untilDate:[NSDate distantPast]
+                                        untilDate:(isHidden() ? [NSDate dateWithTimeIntervalSinceNow:0.1] : [NSDate distantPast])
                                            inMode:NSDefaultRunLoopMode
                                           dequeue:YES])) {
           NSPoint loc = [view convertPoint:[ev locationInWindow] fromView:nil];
           int mx = static_cast<int>(loc.x);
           int my = static_cast<int>(view.bounds.size.height - loc.y); // Top-left pixel origin!
+
+          // Mouse events outside the scene (title bar, window edges) belong to the system,
+          // unless they continue a press, camera drag or aim that began in the scene.
+          const bool isPress = ev.type == NSEventTypeLeftMouseDown || ev.type == NSEventTypeRightMouseDown;
+          const bool isMouse = isPress || ev.type == NSEventTypeLeftMouseUp || ev.type == NSEventTypeRightMouseUp ||
+                               ev.type == NSEventTypeLeftMouseDragged || ev.type == NSEventTypeRightMouseDragged ||
+                               ev.type == NSEventTypeMouseMoved || ev.type == NSEventTypeScrollWheel;
+          const bool inScene = [ev window] == window && NSPointInRect(loc, view.bounds);
+          if (isMouse && !inScene && pressedBtnId < 0 && !draggingCamera && !aimingSlingshot) {
+            if (hoverBtnId >= 0) { hoverBtnId = -1; uiDirty = true; }
+            [NSApp sendEvent:ev];
+            continue;
+          }
+          if (isPress && ![window isKeyWindow]) {
+            [NSApp activateIgnoringOtherApps:YES];
+            [window makeKeyAndOrderFront:nil];
+          }
 
           switch (ev.type) {
             case NSEventTypeLeftMouseDown: {
@@ -692,9 +773,19 @@ int main(int argc, char** argv) {
           }
         }
 
+        if (!running || windowClosed) break;
+        if (isHidden()) { // Minimised or hidden: draw nothing and let time stand still
+          pressedBtnId = hoverBtnId = -1;
+          draggingCamera = aimingSlingshot = false;
+          uiDirty = true;
+          tPrev = tFpsStart = std::chrono::steady_clock::now();
+          fpsFrames = 0;
+          continue;
+        }
+
         int curW = std::max(320, static_cast<int>(view.bounds.size.width));
         int curH = std::max(240, static_cast<int>(view.bounds.size.height));
-        ensureTargets(curW, curH);
+        ensureTargets(curW, curH, useRetina ? static_cast<float>([window backingScaleFactor]) : 1.0f);
 
         auto tNow = std::chrono::steady_clock::now();
         float rawDt = std::clamp(std::chrono::duration<float>(tNow - tPrev).count(), 0.0005f, 0.033f);
@@ -716,28 +807,8 @@ int main(int argc, char** argv) {
             uiDirty = true;
           }
 
-          if (!bodies.empty()) {
-            double hx = bodies[0].px, hy = bodies[0].py, hz = bodies[0].pz;
-            for (size_t i = 1; i < bodies.size(); ++i) {
-              auto& b = bodies[i];
-              double rx = b.px - hx, ry = b.py - hy, rz = b.pz - hz;
-              double r = std::sqrt(rx*rx + ry*ry + rz*rz), ang = std::atan2(ry, rx);
-              if (b.prevAngle < 10.0 && simTime - b.lastPluckTime > 0.18) {
-                static const double spokes[4] = {-1.5707963, 0.0, 1.5707963, 3.1415926};
-                for (double sp : spokes) {
-                  double d0 = std::atan2(std::sin(b.prevAngle - sp), std::cos(b.prevAngle - sp));
-                  double d1 = std::atan2(std::sin(ang - sp), std::cos(ang - sp));
-                  if (((d0 < 0 && d1 >= 0) || (d0 > 0 && d1 <= 0)) && std::abs(d1 - d0) < 1.2) {
-                    synth.triggerPluck(mapOrbitToKeplerHz(r, b.voiceOffset),
-                                       std::clamp(static_cast<float>(rx / 280.0), -0.75f, 0.75f), 0.75f);
-                    b.lastPluckTime = simTime; b.pulseGlow = 1.4f; break;
-                  }
-                }
-              }
-              b.prevAngle = ang;
-              b.pulseGlow = std::max(0.0f, b.pulseGlow - rawDt * 1.8f);
-            }
-          }
+          updateOrbitChimes(bodies, simTime, rawDt,
+                            [&](float hz, float pan, float velocity) { synth.triggerPluck(hz, pan, velocity); });
           for (auto& b : bodies) {
             b.trail.push_back({(float)b.px, (float)b.py, (float)b.pz});
             if (b.trail.size() > 200) b.trail.pop_front();
@@ -759,7 +830,7 @@ int main(int argc, char** argv) {
           }
           const float* col = kPalette[b.colorIndex % 6];
           float bType = b.isBlackHole ? 1.0f : (b.isPulsar ? 2.0f : (b.kind == 0 ? 0.0f : 3.0f));
-          size_t base = static_cast<size_t>(i) * 16;
+          size_t base = static_cast<size_t>(i) * kGpuBodyFloats;
           bPtr[base+0]=(float)b.px; bPtr[base+1]=(float)b.py; bPtr[base+2]=(float)b.pz; bPtr[base+3]=(float)b.mass;
           bPtr[base+4]=col[0]*(1+b.pulseGlow*0.8f); bPtr[base+5]=col[1]*(1+b.pulseGlow*0.8f);
           bPtr[base+6]=col[2]*(1+b.pulseGlow*0.8f); bPtr[base+7]=b.radius;
@@ -792,6 +863,7 @@ int main(int argc, char** argv) {
         simP.scales[3] = static_cast<float>(simTime);
         simP.extra[0] = static_cast<float>(curPreset.softening * curPreset.softening + 4.0);
         simP.extra[1] = kCellSize; simP.extra[2] = ptScale; simP.extra[3] = densityGain;
+        simP.display[0] = displayScale;
 
         if (!paused) {
           id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
@@ -914,7 +986,7 @@ int main(int argc, char** argv) {
         float* rPtr = static_cast<float*>([bufRibbons contents]);
         auto pushRibbon = [&](Vec3f p0, Vec3f p1, float r, float g, float b, float a, float hw, float boost) {
           if (ribbonCount >= kMaxRibbons) return;
-          size_t base = static_cast<size_t>(ribbonCount++) * 12;
+          size_t base = static_cast<size_t>(ribbonCount++) * kRibbonFloats;
           rPtr[base+0]=p0.x; rPtr[base+1]=p0.y; rPtr[base+2]=p0.z; rPtr[base+3]=hw;
           rPtr[base+4]=p1.x; rPtr[base+5]=p1.y; rPtr[base+6]=p1.z; rPtr[base+7]=boost;
           rPtr[base+8]=r; rPtr[base+9]=g; rPtr[base+10]=b; rPtr[base+11]=a;
@@ -970,7 +1042,18 @@ int main(int argc, char** argv) {
           }
         }
 
-        // 2. HDR SCENE RENDER PASS
+        // 2. RAY-TRACED BACKGROUND at one pixel per point (the most expensive shader), then the HDR SCENE PASS
+        MTLRenderPassDescriptor* bgPass = [MTLRenderPassDescriptor renderPassDescriptor];
+        bgPass.colorAttachments[0].texture = texBg;
+        bgPass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        bgPass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> bgEnc = [cmd renderCommandEncoderWithDescriptor:bgPass];
+        [bgEnc setRenderPipelineState:rpsoBg];
+        [bgEnc setFragmentBytes:&camU length:sizeof(camU) atIndex:0];
+        [bgEnc setFragmentBuffer:bufBodies offset:0 atIndex:1];
+        [bgEnc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [bgEnc endEncoding];
+
         MTLRenderPassDescriptor* hdrPass = [MTLRenderPassDescriptor renderPassDescriptor];
         hdrPass.colorAttachments[0].texture = texHdr;
         hdrPass.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -982,10 +1065,10 @@ int main(int argc, char** argv) {
         hdrPass.depthAttachment.clearDepth = 1.0;
 
         id<MTLRenderCommandEncoder> re = [cmd renderCommandEncoderWithDescriptor:hdrPass];
-        [re setRenderPipelineState:rpsoBg];
+        [re setRenderPipelineState:rpsoCopy];
         [re setDepthStencilState:depthOffState];
-        [re setFragmentBytes:&camU length:sizeof(camU) atIndex:0];
-        [re setFragmentBuffer:bufBodies offset:0 atIndex:1];
+        [re setFragmentTexture:texBg atIndex:0];
+        [re setFragmentSamplerState:linSampler atIndex:0];
         [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
         if (bCount > 0) {
@@ -1022,7 +1105,8 @@ int main(int argc, char** argv) {
 
         // 3. SEPARABLE RGBA16FLOAT BLOOM
         if (showBloom) {
-          int bw = std::max(32, fboW / 2), bh = std::max(32, fboH / 2);
+          // Blur steps are based on points, so the glow keeps its size on Retina displays
+          int bh = std::max(32, fboH / 2);
           MTLRenderPassDescriptor* bpA = [MTLRenderPassDescriptor renderPassDescriptor];
           bpA.colorAttachments[0].texture = texBloomA;
           bpA.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -1179,10 +1263,13 @@ int main(int argc, char** argv) {
 
         [cmd presentDrawable:drawable];
         [cmd commit];
+        lastCmd = cmd;
         renderedFrames++;
       }
     }
 
+    [[NSNotificationCenter defaultCenter] removeObserver:closeObserver];
+    finishLastFrame();
     synth.stop();
   }
   return 0;

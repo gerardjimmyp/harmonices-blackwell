@@ -5,12 +5,14 @@
 //  3) True General Relativistic Kerr Spinning Black Hole Null-Geodesic Ray-Tracer + Polar Jets
 //  4) Interactive 3D Rogue Black Hole / Magnetar Pulsar Slingshot & Supernova Blast Sandbox
 
+#include "app_options.hpp"
 #include "blackwell_abi.hpp"
 #include "bitmap_hud.hpp"
 #include "cuda_ptx_benchmark.hpp"
 #include "glsl_blackwell_shaders.hpp"
 #include "harmonices_import.hpp"
 #include "pipewire_synth.hpp"
+#include "video_recorder.hpp"
 
 #include <X11/cursorfont.h>
 #include <algorithm>
@@ -245,29 +247,34 @@ int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
 
   bool benchmarkOnly = false;
-  std::string importArg;
+  CommonOptions options;
   std::string recordMp4Path;
   int recordSeconds = 8;
+  constexpr int kDefaultW = 1560, kDefaultH = 920;
+  int videoW = kDefaultW, videoH = kDefaultH;
+  bool videoSizeGiven = false;
   int maxFrames = 0;
-  int cliPresetOneBased = 1;
-  uint32_t activeParticles = 1048576; // Default directly to 1,048,576 self-gravitating gas particles!
 
   for (int i = 1; i < argc; ++i) {
+    if (parseCommonOption(argc, argv, i, options)) continue;
     std::string a = argv[i];
     if (a == "--benchmark" || a == "-b") {
       benchmarkOnly = true;
-    } else if ((a == "--import" || a == "-i") && i + 1 < argc) {
-      importArg = argv[++i];
-    } else if (a == "--particles" && i + 1 < argc) {
-      activeParticles = std::clamp<uint32_t>(std::atoi(argv[++i]), 16384, kMaxGpuParticles);
     } else if (a == "--record" && i + 1 < argc) {
       recordMp4Path = argv[++i];
+    } else if (a == "--size" && i + 1 < argc) {
+      if (!parseVideoSize(argv[++i], videoW, videoH)) {
+        std::fprintf(stderr, "--size needs WIDTHxHEIGHT with even numbers from 320 to 4096, for example 3840x2160 (got '%s')\n", argv[i]);
+        return 1;
+      }
+      videoSizeGiven = true;
+    } else if (a == "--record" || a == "--size") {
+      std::fprintf(stderr, "%s needs a value\n", a.c_str());
+      return 1;
     } else if (a == "--seconds" && i + 1 < argc) {
       recordSeconds = std::max(1, std::atoi(argv[++i]));
     } else if (a == "--frames" && i + 1 < argc) {
       maxFrames = std::max(1, std::atoi(argv[++i]));
-    } else if (a == "--preset" && i + 1 < argc) {
-      cliPresetOneBased = std::max(1, std::atoi(argv[++i]));
     } else if (a == "--help" || a == "-h") {
       std::printf(
           "BLACKWELL COSMOS v2.0 — Native RTX 5070 Relativistic Self-Gravitating Gas & Kerr Black Hole Studio\n"
@@ -276,10 +283,20 @@ int main(int argc, char** argv) {
           "  ./bin/blackwell-cosmos --benchmark           Run bare-metal CUDA 13.0 PTX silicon benchmark\n"
           "  ./bin/blackwell-cosmos --import '<url|json>' Load any harmonices.app ?u= link or .json file\n"
           "  ./bin/blackwell-cosmos --particles 1048576   Set initial GDDR7 particle count\n"
-          "  ./bin/blackwell-cosmos --record out.mp4      Record 60 FPS hardware MP4 video\n");
+          "  ./bin/blackwell-cosmos --record out.mp4      Record 60 FPS MP4 video, without sound (8 seconds at 1560x920)\n"
+          "      --seconds 20                             Length of the recording\n"
+          "      --size 3840x2160                         Record in 4K (or another size), without the on-screen controls\n");
       return 0;
     }
   }
+
+  const bool recording = !recordMp4Path.empty();
+  if (videoSizeGiven && !recording) {
+    std::fprintf(stderr, "--size works only together with --record\n");
+    return 1;
+  }
+
+  uint32_t activeParticles = options.particles;
 
   if (benchmarkOnly) {
     return runBlackwellCudaBenchmark();
@@ -295,6 +312,10 @@ int main(int argc, char** argv) {
   }
 
   Display* dpy = XOpenDisplay(nullptr);
+  if (!dpy && recording) {
+    std::fprintf(stderr, "No X11/XWayland display: cannot record\n");
+    return 1;
+  }
   if (!dpy) {
     std::fprintf(stderr, "No X11/XWayland DISPLAY detected — running headless CUDA PTX Silicon Benchmark:\n");
     return runBlackwellCudaBenchmark();
@@ -328,7 +349,12 @@ int main(int argc, char** argv) {
   }
   XVisualInfo* vi = gl.glXGetVisualFromFBConfig(dpy, fbc[0]);
 
-  int winW = 1560, winH = 920;
+  int winW = kDefaultW, winH = kDefaultH; // Real window size; follows the desktop
+  if (videoSizeGiven) { // Same proportions as the video, so the preview is not stretched
+    const double fit = std::min(static_cast<double>(kDefaultW) / videoW, static_cast<double>(kDefaultH) / videoH);
+    winW = static_cast<int>(std::lround(videoW * fit));
+    winH = static_cast<int>(std::lround(videoH * fit));
+  }
   XSetWindowAttributes swa{};
   swa.colormap = XCreateColormap(dpy, RootWindow(dpy, vi->screen), vi->visual, AllocNone);
   swa.event_mask = ExposureMask | KeyPressMask | ButtonPressMask | ButtonReleaseMask |
@@ -377,7 +403,7 @@ int main(int argc, char** argv) {
   nvml.init();
 
   PipeWireSynthesizer synth;
-  if (recordMp4Path.empty() && maxFrames == 0) {
+  if (!recording && maxFrames == 0) {
     synth.start();
   }
 
@@ -496,7 +522,21 @@ int main(int argc, char** argv) {
   int prevTopUploadH = winH;
   int prevBotUploadY = 0;
 
-  // Offscreen RGBA16F HDR & Half-Res Bloom Framebuffers
+  // HUD image size: the window's, except when the HUD is part of a default-size video
+  int uiW = winW, uiH = winH;
+  auto ensureHud = [&]() {
+    uiW = std::max(64, recording && !videoSizeGiven ? videoW : winW);
+    uiH = std::max(64, recording && !videoSizeGiven ? videoH : winH);
+    if (uiW == hud.width && uiH == hud.height) return;
+    hud.resize(uiW, uiH);
+    gl.glBindTexture(GL_TEXTURE_2D_V, hudTex);
+    gl.glTexImage2D(GL_TEXTURE_2D_V, 0, GL_RGBA8_V, hud.width, hud.height, 0, GL_RGBA_V, GL_UNSIGNED_BYTE_V, hud.rgba.data());
+    uiDirty = true;
+    prevTopUploadH = uiH;
+    prevBotUploadY = 0;
+  };
+
+  // Offscreen RGBA16F HDR & Half-Res Bloom Framebuffers, at the size of the scene (the video's when recording)
   GLuint hdrFbo = 0, hdrColorTex = 0, hdrDepthRbo = 0;
   GLuint bloomFboA = 0, bloomTexA = 0, bloomFboB = 0, bloomTexB = 0;
   int fboW = 0, fboH = 0;
@@ -514,12 +554,6 @@ int main(int argc, char** argv) {
     }
     fboW = std::max(64, w);
     fboH = std::max(64, h);
-    hud.resize(fboW, fboH);
-    gl.glBindTexture(GL_TEXTURE_2D_V, hudTex);
-    gl.glTexImage2D(GL_TEXTURE_2D_V, 0, GL_RGBA8_V, hud.width, hud.height, 0, GL_RGBA_V, GL_UNSIGNED_BYTE_V, hud.rgba.data());
-    uiDirty = true;
-    prevTopUploadH = fboH;
-    prevBotUploadY = 0;
     int bw = std::max(32, fboW / 2), bh = std::max(32, fboH / 2);
 
     auto makeHdrTex = [&](GLuint& tex, int tw, int th) {
@@ -557,17 +591,18 @@ int main(int argc, char** argv) {
 
   // Load 7 Presets (+ optional --import HARMONICES universe!)
   std::vector<BlackwellPreset> presets = buildBlackwellPresets();
-  if (!importArg.empty()) {
+  if (!options.importArg.empty()) {
     BlackwellPreset imported;
-    if (importHarmonicesUniverse(importArg, imported)) {
+    std::string error;
+    if (importHarmonicesUniverse(options.importArg, imported, &error)) {
       presets.insert(presets.begin(), imported);
       std::printf("Imported HARMONICES universe (%zu bodies)!\n", presets[0].bodies.size());
     } else {
-      std::fprintf(stderr, "Warning: Could not parse --import argument; starting default preset.\n");
+      std::fprintf(stderr, "Warning: --import failed: %s. Starting with the built-in worlds.\n", error.c_str());
     }
   }
 
-  int presetIdx = std::clamp(cliPresetOneBased - 1, 0, std::max(0, static_cast<int>(presets.size()) - 1));
+  int presetIdx = std::clamp(options.presetOneBased - 1, 0, std::max(0, static_cast<int>(presets.size()) - 1));
   std::vector<MassiveBody> bodies;
   std::vector<SupernovaRing> blastRings;
 
@@ -702,19 +737,36 @@ int main(int argc, char** argv) {
 
   seedParticlesForPreset(presets[presetIdx]);
 
-  // Optional FFmpeg hardware NVENC / x264 recorder pipe
-  FILE* ffmpegPipe = nullptr;
+  // Optional video recording: frames are read from their own framebuffer, never from the window
+  VideoRecorder recorder;
   std::vector<uint8_t> recordFrameBuf;
-  int totalRecordFrames = recordSeconds * 60;
-  if (!recordMp4Path.empty()) {
-    std::string cmd = "ffmpeg -y -f rawvideo -pix_fmt rgba -s " + std::to_string(winW) + "x" +
-                      std::to_string(winH) + " -r 60 -i - -vf vflip -c:v h264_nvenc -preset p4 -b:v 20M -pix_fmt yuv420p '" +
-                      recordMp4Path + "' 2>/dev/null || ffmpeg -y -f rawvideo -pix_fmt rgba -s " +
-                      std::to_string(winW) + "x" + std::to_string(winH) + " -r 60 -i - -vf vflip -c:v libx264 -preset fast -crf 18 -pix_fmt yuv420p '" +
-                      recordMp4Path + "' 2>/dev/null";
-    ffmpegPipe = popen(cmd.c_str(), "w");
-    recordFrameBuf.resize(static_cast<size_t>(winW) * winH * 4);
-    maxFrames = totalRecordFrames;
+  GLuint videoFbo = 0, videoTex = 0;
+  int recordedFrames = 0;
+  bool recordFailed = false;
+  // Keeps particles, lines and glow in proportion when the video is larger than the default window
+  const float displayScale = videoSizeGiven ? static_cast<float>(videoH) / kDefaultH : 1.0f;
+  if (recording) {
+    std::string error;
+    if (!recorder.start(recordMp4Path, videoW, videoH, error)) {
+      std::fprintf(stderr, "Cannot record: %s\n", error.c_str());
+      return 1;
+    }
+    recordFrameBuf.resize(static_cast<size_t>(videoW) * videoH * 4);
+    maxFrames = recordSeconds * 60;
+    gl.glGenTextures(1, &videoTex);
+    gl.glBindTexture(GL_TEXTURE_2D_V, videoTex);
+    gl.glTexImage2D(GL_TEXTURE_2D_V, 0, GL_RGBA8_V, videoW, videoH, 0, GL_RGBA_V, GL_UNSIGNED_BYTE_V, nullptr);
+    gl.glTexParameteri(GL_TEXTURE_2D_V, GL_TEXTURE_MIN_FILTER_V, GL_NEAREST_V);
+    gl.glTexParameteri(GL_TEXTURE_2D_V, GL_TEXTURE_MAG_FILTER_V, GL_NEAREST_V);
+    gl.glGenFramebuffers(1, &videoFbo);
+    gl.glBindFramebuffer(GL_FRAMEBUFFER_V, videoFbo);
+    gl.glFramebufferTexture2D(GL_FRAMEBUFFER_V, GL_COLOR_ATTACHMENT0_V, GL_TEXTURE_2D_V, videoTex, 0);
+    const bool complete = gl.glCheckFramebufferStatus(GL_FRAMEBUFFER_V) == GL_FRAMEBUFFER_COMPLETE_V;
+    gl.glBindFramebuffer(GL_FRAMEBUFFER_V, 0);
+    if (!complete) {
+      std::fprintf(stderr, "Cannot record: the GPU refused a %dx%d image\n", videoW, videoH);
+      return 1;
+    }
   }
 
   // Camera, Physics Engines & Interactive Sandbox Weapon State
@@ -948,13 +1000,20 @@ int main(int argc, char** argv) {
     while (XPending(dpy) > 0) {
       XEvent ev;
       XNextEvent(dpy, &ev);
+      // The HUD and the scene can differ in size from the window while recording: use HUD positions from here on
+      if (ev.type == ButtonPress || ev.type == ButtonRelease) {
+        ev.xbutton.x = static_cast<int>(static_cast<int64_t>(ev.xbutton.x) * uiW / winW);
+        ev.xbutton.y = static_cast<int>(static_cast<int64_t>(ev.xbutton.y) * uiH / winH);
+      } else if (ev.type == MotionNotify) {
+        ev.xmotion.x = static_cast<int>(static_cast<int64_t>(ev.xmotion.x) * uiW / winW);
+        ev.xmotion.y = static_cast<int>(static_cast<int64_t>(ev.xmotion.y) * uiH / winH);
+      }
       if (ev.type == ClientMessage && static_cast<Atom>(ev.xclient.data.l[0]) == wmDelete) {
         running = false;
       } else if (ev.type == ConfigureNotify) {
-        if (recordMp4Path.empty()) {
-          winW = std::max(320, ev.xconfigure.width);
-          winH = std::max(240, ev.xconfigure.height);
-        }
+        winW = std::max(recording ? 1 : 320, ev.xconfigure.width);
+        winH = std::max(recording ? 1 : 240, ev.xconfigure.height);
+        ensureHud();
       } else if (ev.type == LeaveNotify) {
         if (hoverBtnId != -1) {
           hoverBtnId = -1;
@@ -970,13 +1029,13 @@ int main(int argc, char** argv) {
             aimingSlingshot = false;
             uiDirty = true;
           } else if (activeTool == SandboxTool::ClickSupernova) {
-            Vec3f hit3D = unprojectScreenToPlaneZ(ev.xbutton.x, ev.xbutton.y, fboW, fboH, invViewProj, camEye, hubPos.z);
+            Vec3f hit3D = unprojectScreenToPlaneZ(ev.xbutton.x, ev.xbutton.y, uiW, uiH, invViewProj, camEye, hubPos.z);
             detonateSupernovaAt(hit3D, true);
             paused = false;
           } else if (activeTool == SandboxTool::SlingBlackHole || activeTool == SandboxTool::SlingPulsar) {
             aimingSlingshot = true;
             aimingWeapon = activeTool;
-            slingSpawn3D = unprojectScreenToPlaneZ(ev.xbutton.x, ev.xbutton.y, fboW, fboH, invViewProj, camEye, hubPos.z);
+            slingSpawn3D = unprojectScreenToPlaneZ(ev.xbutton.x, ev.xbutton.y, uiW, uiH, invViewProj, camEye, hubPos.z);
             slingTarget3D = slingSpawn3D;
           } else {
             pressedBtnId = -1;
@@ -990,7 +1049,7 @@ int main(int argc, char** argv) {
           if (activeTool == SandboxTool::OrbitCam) {
             aimingSlingshot = true;
             aimingWeapon = SandboxTool::SlingBlackHole;
-            slingSpawn3D = unprojectScreenToPlaneZ(ev.xbutton.x, ev.xbutton.y, fboW, fboH, invViewProj, camEye, hubPos.z);
+            slingSpawn3D = unprojectScreenToPlaneZ(ev.xbutton.x, ev.xbutton.y, uiW, uiH, invViewProj, camEye, hubPos.z);
             slingTarget3D = slingSpawn3D;
           } else {
             draggingCamera = true;
@@ -1041,7 +1100,7 @@ int main(int argc, char** argv) {
           camYaw -= dx * 0.0065f;
           camPitch = std::clamp(camPitch + dy * 0.0055f, -1.30f, 1.45f);
         } else if (aimingSlingshot) {
-          slingTarget3D = unprojectScreenToPlaneZ(ev.xmotion.x, ev.xmotion.y, fboW, fboH, invViewProj, camEye, hubPos.z);
+          slingTarget3D = unprojectScreenToPlaneZ(ev.xmotion.x, ev.xmotion.y, uiW, uiH, invViewProj, camEye, hubPos.z);
         } else {
           int newHover = hud.hitTest(ev.xmotion.x, ev.xmotion.y);
           if (newHover != hoverBtnId) {
@@ -1093,10 +1152,11 @@ int main(int argc, char** argv) {
     auto tNow = std::chrono::steady_clock::now();
     float rawDt = std::chrono::duration<float>(tNow - tPrev).count();
     tPrev = tNow;
-    if (!recordMp4Path.empty()) rawDt = 1.0f / 60.0f;
+    if (recording) rawDt = 1.0f / 60.0f;
     rawDt = std::clamp(rawDt, 0.0005f, 0.033f);
 
-    ensureFbos(winW, winH);
+    ensureHud();
+    ensureFbos(recording ? videoW : winW, recording ? videoH : winH);
     const BlackwellPreset& curPreset = presets[presetIdx];
     float physDt = static_cast<float>(rawDt * 6.0 * curPreset.timeScale * simSpeedMul);
 
@@ -1120,33 +1180,8 @@ int main(int argc, char** argv) {
       }
 
       // Meridian spoke crossings -> PipeWire polyphonic Keplerian chimes!
-      if (!bodies.empty()) {
-        double hx = bodies[0].px, hy = bodies[0].py, hz = bodies[0].pz;
-        for (size_t i = 1; i < bodies.size(); ++i) {
-          auto& b = bodies[i];
-          double rx = b.px - hx, ry = b.py - hy, rz = b.pz - hz;
-          double r = std::sqrt(rx * rx + ry * ry + rz * rz);
-          double ang = std::atan2(ry, rx);
-          if (b.prevAngle < 10.0 && simTime - b.lastPluckTime > 0.18) {
-            static const double spokes[4] = {-1.5707963, 0.0, 1.5707963, 3.1415926};
-            for (double sp : spokes) {
-              double d0 = std::atan2(std::sin(b.prevAngle - sp), std::cos(b.prevAngle - sp));
-              double d1 = std::atan2(std::sin(ang - sp), std::cos(ang - sp));
-              if (((d0 < 0 && d1 >= 0) || (d0 > 0 && d1 <= 0)) && std::abs(d1 - d0) < 1.2) {
-                float hzNote = mapOrbitToKeplerHz(r, b.voiceOffset);
-                float pan = std::clamp(static_cast<float>(rx / 280.0), -0.75f, 0.75f);
-                float vel = std::clamp(static_cast<float>(std::sqrt(b.vx*b.vx + b.vy*b.vy) / 18.0), 0.2f, 1.0f);
-                synth.triggerPluck(hzNote, pan, vel);
-                b.lastPluckTime = simTime;
-                b.pulseGlow = 1.4f;
-                break;
-              }
-            }
-          }
-          b.prevAngle = ang;
-          b.pulseGlow = std::max(0.0f, b.pulseGlow - rawDt * 1.8f);
-        }
-      }
+      updateOrbitChimes(bodies, simTime, rawDt,
+                        [&](float hz, float pan, float velocity) { synth.triggerPluck(hz, pan, velocity); });
 
       for (auto& b : bodies) {
         b.trail.push_back({(float)b.px, (float)b.py, (float)b.pz});
@@ -1493,6 +1528,7 @@ int main(int argc, char** argv) {
     float densityGain = std::clamp(std::sqrt(240000.0f / static_cast<float>(activeParticles)), 0.38f, 1.15f);
     gl.glUniform1f(gl.glGetUniformLocation(progParticles, "uPointScale"), ptScale);
     gl.glUniform1f(gl.glGetUniformLocation(progParticles, "uDensityGain"), densityGain);
+    gl.glUniform1f(gl.glGetUniformLocation(progParticles, "uDisplayScale"), displayScale);
     gl.glBindVertexArray(emptyVao);
     gl.glDrawArrays(GL_POINTS_V, 0, static_cast<GLsizei>(activeParticles));
 
@@ -1500,7 +1536,7 @@ int main(int argc, char** argv) {
     if (ribbonCount > 0) {
       gl.glUseProgram(progRibbon);
       gl.glUniformMatrix4fv(gl.glGetUniformLocation(progRibbon, "uViewProj"), 1, GL_FALSE_V, viewProj.m);
-      gl.glUniform2f(gl.glGetUniformLocation(progRibbon, "uViewport"), static_cast<float>(fboW), static_cast<float>(fboH));
+      gl.glUniform2f(gl.glGetUniformLocation(progRibbon, "uViewport"), fboW / displayScale, fboH / displayScale);
       gl.glBindVertexArray(ribbonVao);
       gl.glDrawArraysInstanced(GL_TRIANGLES_V, 0, 6, static_cast<GLsizei>(ribbonCount));
     }
@@ -1518,30 +1554,16 @@ int main(int argc, char** argv) {
       gl.glActiveTexture(GL_TEXTURE0_V);
       gl.glBindTexture(GL_TEXTURE_2D_V, hdrColorTex);
       gl.glUniform1i(gl.glGetUniformLocation(progBloom, "uTex"), 0);
-      gl.glUniform2f(gl.glGetUniformLocation(progBloom, "uStep"), 1.35f / fboW, 0.0f);
+      gl.glUniform2f(gl.glGetUniformLocation(progBloom, "uStep"), 1.35f * displayScale / fboW, 0.0f);
       gl.glUniform1i(gl.glGetUniformLocation(progBloom, "uBrightPass"), 1);
       gl.glDrawArrays(GL_TRIANGLES_V, 0, 3);
 
       gl.glBindFramebuffer(GL_FRAMEBUFFER_V, bloomFboB);
       gl.glBindTexture(GL_TEXTURE_2D_V, bloomTexA);
-      gl.glUniform2f(gl.glGetUniformLocation(progBloom, "uStep"), 0.0f, 1.35f / bh);
+      gl.glUniform2f(gl.glGetUniformLocation(progBloom, "uStep"), 0.0f, 1.35f * displayScale / bh);
       gl.glUniform1i(gl.glGetUniformLocation(progBloom, "uBrightPass"), 0);
       gl.glDrawArrays(GL_TRIANGLES_V, 0, 3);
     }
-
-    // 4. ACES FILMIC COMPOSITE -> DEFAULT SWAPCHAIN
-    gl.glBindFramebuffer(GL_FRAMEBUFFER_V, 0);
-    gl.glViewport(0, 0, fboW, fboH);
-    gl.glUseProgram(progComposite);
-    gl.glActiveTexture(GL_TEXTURE0_V);
-    gl.glBindTexture(GL_TEXTURE_2D_V, hdrColorTex);
-    gl.glUniform1i(gl.glGetUniformLocation(progComposite, "uHdrTex"), 0);
-    gl.glActiveTexture(GL_TEXTURE1_V);
-    gl.glBindTexture(GL_TEXTURE_2D_V, bloomTexB);
-    gl.glUniform1i(gl.glGetUniformLocation(progComposite, "uBloomTex"), 1);
-    gl.glUniform1f(gl.glGetUniformLocation(progComposite, "uBloomStrength"), showBloom ? 0.94f : 0.0f);
-    gl.glUniform1f(gl.glGetUniformLocation(progComposite, "uExposure"), 1.08f);
-    gl.glDrawArrays(GL_TRIANGLES_V, 0, 3);
 
     // ========================================================================
     // 5. INTERACTIVE NATIVE STUDIO UI & LIVE NVML BLACKWELL SILICON TELEMETRY
@@ -1776,21 +1798,43 @@ int main(int argc, char** argv) {
       }
     }
 
-    gl.glViewport(0, 0, fboW, fboH);
-    gl.glEnable(GL_BLEND_V);
-    gl.glBlendFunc(GL_SRC_ALPHA_V, GL_ONE_MINUS_SRC_ALPHA_V);
-    gl.glUseProgram(progHud);
-    gl.glActiveTexture(GL_TEXTURE0_V);
-    gl.glBindTexture(GL_TEXTURE_2D_V, hudTex);
-    gl.glUniform1i(gl.glGetUniformLocation(progHud, "uHudTex"), 0);
-    gl.glDrawArrays(GL_TRIANGLES_V, 0, 3);
-    gl.glDisable(GL_BLEND_V);
+    // 6. FINAL PASSES: ACES filmic composite, then the HUD
+    auto present = [&](GLuint target, int width, int height, bool withHud) {
+      gl.glBindFramebuffer(GL_FRAMEBUFFER_V, target);
+      gl.glViewport(0, 0, width, height);
+      gl.glUseProgram(progComposite);
+      gl.glActiveTexture(GL_TEXTURE0_V);
+      gl.glBindTexture(GL_TEXTURE_2D_V, hdrColorTex);
+      gl.glUniform1i(gl.glGetUniformLocation(progComposite, "uHdrTex"), 0);
+      gl.glActiveTexture(GL_TEXTURE1_V);
+      gl.glBindTexture(GL_TEXTURE_2D_V, bloomTexB);
+      gl.glUniform1i(gl.glGetUniformLocation(progComposite, "uBloomTex"), 1);
+      gl.glUniform1f(gl.glGetUniformLocation(progComposite, "uBloomStrength"), showBloom ? 0.94f : 0.0f);
+      gl.glUniform1f(gl.glGetUniformLocation(progComposite, "uExposure"), 1.08f);
+      gl.glDrawArrays(GL_TRIANGLES_V, 0, 3);
 
-    if (ffmpegPipe) {
-      gl.glViewport(0, 0, fboW, fboH);
-      gl.glReadPixels(0, 0, fboW, fboH, GL_RGBA_V, GL_UNSIGNED_BYTE_V, recordFrameBuf.data());
-      std::fwrite(recordFrameBuf.data(), 1, recordFrameBuf.size(), ffmpegPipe);
+      if (!withHud) return;
+      gl.glEnable(GL_BLEND_V);
+      gl.glBlendFunc(GL_SRC_ALPHA_V, GL_ONE_MINUS_SRC_ALPHA_V);
+      gl.glUseProgram(progHud);
+      gl.glActiveTexture(GL_TEXTURE0_V);
+      gl.glBindTexture(GL_TEXTURE_2D_V, hudTex);
+      gl.glUniform1i(gl.glGetUniformLocation(progHud, "uHudTex"), 0);
+      gl.glDrawArrays(GL_TRIANGLES_V, 0, 3);
+      gl.glDisable(GL_BLEND_V);
+    };
+
+    if (recording) {
+      present(videoFbo, videoW, videoH, !videoSizeGiven);
+      gl.glReadPixels(0, 0, videoW, videoH, GL_RGBA_V, GL_UNSIGNED_BYTE_V, recordFrameBuf.data());
+      if (recorder.writeFrame(recordFrameBuf.data())) {
+        ++recordedFrames;
+      } else {
+        recordFailed = true;
+        running = false;
+      }
     }
+    present(0, winW, winH, true);
 
     gl.glXSwapBuffers(dpy, win);
 
@@ -1800,9 +1844,14 @@ int main(int argc, char** argv) {
     }
   }
 
-  if (ffmpegPipe) {
-    pclose(ffmpegPipe);
-    std::printf("Saved 60 FPS hardware MP4 recording to: %s\n", recordMp4Path.c_str());
+  if (recording) {
+    std::string error;
+    if (recorder.finish(error) && !recordFailed) {
+      std::printf("Saved %d frames (%.1f s) at %dx%d to: %s\n", recordedFrames, recordedFrames / 60.0, videoW, videoH, recordMp4Path.c_str());
+    } else {
+      recordFailed = true;
+      std::fprintf(stderr, "Recording failed: %s. The file may be missing or incomplete: %s\n", error.c_str(), recordMp4Path.c_str());
+    }
   }
 
   synth.stop();
@@ -1813,5 +1862,5 @@ int main(int argc, char** argv) {
   XFreeCursor(dpy, crossCursor);
   XDestroyWindow(dpy, win);
   XCloseDisplay(dpy);
-  return 0;
+  return recordFailed ? 1 : 0;
 }
