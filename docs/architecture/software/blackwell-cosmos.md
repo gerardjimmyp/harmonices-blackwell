@@ -1,0 +1,688 @@
+# Blackwell Cosmos — Software Architecture
+
+Status: approved
+Revision: 2
+Date: 2026-12-25
+Mode: as-built
+System architecture: reconstructed — see §1.3
+Standard: ASPICE SWE.2 (work product 04-04 Software architectural design) with IEEE 42010 / IEEE 1016 conformance map (§14)
+Phase gate: detail design and implementation are blocked until Status: approved.
+
+## Executive summary
+Blackwell Cosmos is a single-process desktop GPU sandbox with three native front ends (Linux, Windows, macOS) over shared C++ headers and two shader sets. This document describes the structure the code has today: 13 components and 12 interfaces in five layers, with dependencies pointing down only.
+
+**Decision:** keep this structure (Option A), and move shared logic out of the front ends one piece at a time towards a common core (Option B). Option B scores slightly higher on paper (3.48 against 3.41), but adopting it in one step would rewrite macOS and Windows code that cannot be tested here.
+
+**Top targets:** at least 122 fps on the Linux reference machine, at least 30 fps on a Retina Mac, every Metal pipeline built in CI. **Top risk:** on macOS the CPU can overwrite data the GPU is still reading (D-2). Detail design starts with the shader check, then frame synchronisation, then Retina rendering.
+
+## 1. Introduction
+### 1.1 Purpose and scope
+Blackwell Cosmos is a desktop GPU astrophysics sandbox: one process, one window, up to 1,048,576 particles around up to 64 drawn massive bodies. This document covers the application, its tests, and its packaging. The harmonices.app website is out of scope.
+### 1.2 Definitions and references
+- **Front end:** the platform source file that owns the window, graphics API and frame loop. **HUD:** the on-screen controls. **MSL:** Metal Shading Language. **Point / pixel:** a macOS layout unit and a physical display pixel; Retina displays have 2 pixels per point. **mm:** `src/main_macos_metal.mm`.
+- Detail designs: `docs/design/*.md`. User documentation: `README.md`.
+### 1.3 Upstream inputs
+No system architecture or requirements document exists. The context is reconstructed from `README.md`, `CMakeLists.txt`, `Makefile`, `scripts/`, the release workflow and the code. Requirement IDs (ASR-nn) are assigned here.
+### 1.4 As-built basis
+Baseline: commit `18208c2` on `fix/physics-claims`. Read through entry points, the include graph, shader entry points and the frame loops. **Covered deeply:** SWC-03, SWC-08 and what they use (the pending features touch them). **Catalogue level:** SWC-01, SWC-02, SWC-07, SWC-09 to SWC-12.
+
+Items marked **[planned]** are not in the baseline. They are the interface changes this document authorises for the pending features.
+
+Deviations from the intended structure:
+
+| ID | Deviation | Evidence |
+|---|---|---|
+| D-1 | Application logic (seeding, UI actions, HUD layout, frame step) is copied into each front end instead of shared, and has drifted: Windows has no orbit chimes and ignores its command line; macOS and Windows have only quit and pause keys; chime loudness is fixed on macOS | seeding `main.cpp:583`, `main_win32.cpp:486`, `mm:421`; actions `main.cpp:871`, `main_win32.cpp:576`, `mm:535`; chimes `main.cpp:1139`, `mm:731`, none in `main_win32.cpp`; keys `main.cpp:1057` |
+| D-2 | On macOS the CPU rewrites buffers and the HUD texture that earlier, uncompleted frames may still read. No semaphore, completion handler or wait exists. Found by reading; no visible effect has been reported | bodies `mm:749`, ribbons `mm:914`, HUD `mm:1153`, particles on re-seed `mm:424` |
+| D-3 | CPU structs that mirror shader structs are kept in step by hand, with no size or offset check | `mm:169-194`, `metal_blackwell_shaders.hpp:15-47`; raw float writes for bodies `mm:762-767` and ribbons `mm:914-920` |
+| D-4 | Physics and rendering are written twice, in GLSL and MSL, with no parity test. One known difference: minimum particle size 1.15 versus 1.2 pixels | `glsl_blackwell_shaders.hpp:996`, `vsParticles` in `metal_blackwell_shaders.hpp` |
+| D-5 | The importer has no limits on file size, body count or number range, and shares a header with the simulation | `harmonices_import.hpp:520-611` |
+| D-6 | The `--record` path is pasted into a shell command unescaped | `main.cpp:710-715` |
+| D-8 | On macOS, mouse presses, releases, moves, drags and scrolls are never passed on to the system, so the title-bar buttons may not respond; and the loop ends when the window is not visible, so hiding or minimising it quits the app. Found by reading; needs a check on a Mac | `mm:600`, `mm:611-678` |
+| D-9 | On Linux, if `pw-cat` is missing or dies, the audio thread clears `running_` itself, so `stop()` returns without joining it and the program can abort on exit. Flush errors are ignored, so the thread can also spin. Reproduced with the header alone | `pipewire_synth.hpp:39-46`, `:192-198` |
+| D-7 | On macOS, missing shader functions are not checked by name, and shaders compile after the window opens | `mm:275`, `mm:299-300`, `mm:246-272` |
+
+## 2. Stakeholders and concerns
+| Stakeholder | Concerns (what they need this architecture to answer) | Addressed in § |
+|---|---|---|
+| Owner and developer | Where does a change go? What must be repeated per platform? | 5, 13 |
+| Users | Does it start on my machine, look right and run smoothly? | 7, 8 |
+| Tester / integrator | What can be checked without a Mac or a GPU? | 6, 11 |
+| Security reviewer | What untrusted input exists, and what runs external programs? | 9.1 |
+| Detail designers | Which interfaces and limits apply to my component? | 6, 13 |
+
+## 3. Architecturally significant requirements
+### 3.1 Allocated requirements
+| ASR-ID | Source (system REQ / subsystem / AC) | Requirement | Why architecturally significant |
+|---|---|---|---|
+| ASR-01 | README, platforms | Run natively on Linux x86_64 (OpenGL 4.6), Windows x64 (OpenGL 4.6) and macOS on Apple Silicon (Metal) | Two graphics APIs, three window systems |
+| ASR-02 | README, item 2 | Simulate and draw up to 1,048,576 particles on the GPU with self-gravity and gas shocks | Particle data stays on the GPU |
+| ASR-03 | README, item 1 | Render ray-traced Kerr black holes, up to 8 at once | Dominant per-pixel cost |
+| ASR-04 | README, sandbox | Let the user orbit the camera, fling objects, detonate supernovae and change settings live | Input, HUD and simulation share the frame loop |
+| ASR-05 | README, audio | Play 48 kHz stereo sound driven by the simulation | Needs its own thread or callback |
+| ASR-06 | README, import | Load harmonices.app universes from a file, link or JSON (Linux, macOS) | The only untrusted input |
+| ASR-07 | README, usage | Offer a CUDA benchmark and MP4 recording on Linux | Optional libraries and external programs |
+| ASR-08 | User request 2026-12-25 | Render at full Retina resolution on MacBook Pro without tracing the background at that resolution | Separates points from pixels across the front end |
+| ASR-09 | User request 2026-12-25 | Detect Metal shader errors in the GitHub build | Needs a mode that starts no window |
+| ASR-10 | Derived from ASR-08 and D-2 | On macOS, never overwrite data an earlier frame still uses | Constrains the whole frame loop |
+### 3.2 Quality targets
+| ID | Attribute | Target (measurable) | Source (system doc target ID) |
+|---|---|---|---|
+| QT-01 | Frame rate, Linux reference | ≥ 122 fps on preset 1 (measured 136) | Measured baseline, less 10% |
+| QT-02 | Frame rate, macOS Retina | ≥ 30 fps at 1M particles | Proposed: simulation time is capped at 33 ms per frame (`mm:700`) |
+| QT-03 | GPU memory, macOS at 2x, default window | ≤ 350 MiB | Proposed |
+| QT-04 | Physics correctness | 100% of physics checks pass | `tests/test_physics.cpp` |
+| QT-05 | Shader validity, macOS | 100% of pipelines build in CI | ASR-09 |
+### 3.3 Constraints
+C++20 and Objective-C++; no third-party libraries; one translation unit per platform with header-only sharing; graphics, CUDA and telemetry libraries loaded at run time on Linux; ad-hoc signed macOS app; one developer; no Mac available locally, so CI is the only macOS evidence. CI runs only on version tags and manual dispatch. No safety or regulatory standard applies.
+### 3.4 Assumptions
+| A-ID | Assumption | Value used | Confidence | Impact if wrong |
+|---|---|---|---|---|
+| A-01 | Minimum Mac | M1, macOS 13 (`LSMinimumSystemVersion`) | medium | Retina may need to be off by default |
+| A-02 | GitHub's macOS runner offers a Metal device | yes | medium | The shader check fails visibly and an offline compiler is needed |
+| A-03 | Intel Macs | not supported | medium (question open with the user) | New system architecture work |
+| A-04 | Differences between platforms in D-1 | unintended | medium | Parity work is unnecessary |
+
+## 4. Architecture analysis and decision
+### 4.1 Evaluation criteria and weights
+| Criterion | Weight | Why this weight (source requirement/constraint) |
+|---|---|---|
+| Migration cost and risk | 25 | One developer, no local Mac (§3.3); working releases exist |
+| Modularity / changeability | 20 | D-1: every feature is written three times |
+| Testability | 20 | QT-04, QT-05; front-end logic is unreachable by tests |
+| Performance and resource fit | 15 | ASR-02, ASR-03, QT-01 to QT-03 |
+| Interface clarity | 10 | D-3 |
+| Fit with constraints and team | 5 | §3.3 |
+| Security | 5 | ASR-06; low exposure, no network |
+### 4.2 Candidate architectures
+#### Option A — As-built: layered headers under three monolithic front ends
+**Style and layer model** — Front ends at the top; shared modules, shader sources and a platform loader below. Dependencies point down only.
+**Frameworks per layer** — X11/GLX, Win32/WGL and Cocoa/Metal in the front ends; standard C++ below. All already in use.
+**Module decomposition sketch** — The 13 components of §5.2, joined by direct calls. Each front end owns all application state as locals of `main`.
+**Quality targets / KPIs** — Meets QT-01 as measured. No call or abstraction overhead.
+**Modularity** — Shared modules are independent. Coupling concentrates in the front ends (1,817, 1,190 and 1,030 lines), and shared behaviour is copied.
+**Testability / security / safety** — Only the simulation core has tests. The importer can be hardened in place.
+**Migration cost** — None. Rules and the corrections in §12 can be applied one at a time.
+**Best when** — Few further features are expected, or a change is confined to one platform, as both pending features are.
+**Key risks** — Drift between platforms continues (D-1).
+#### Option B — Functional core with platform shells
+**Style and layer model** — A graphics-free application core (`CosmosApp`: state, actions, seeding, frame step, HUD layout, body packing) that turns events and elapsed time into a frame description. Shells feed events in and draw the result. The core never depends on a shell.
+**Frameworks per layer** — Standard C++ for the core; the same platform APIs in the shells.
+**Module decomposition sketch** — Core, simulation, importer and HUD in headers; three shells that own only windows, GPU resources, passes and audio start-up.
+**Quality targets / KPIs** — The same GPU work, so QT-01 should hold; frame data is built once per frame on the CPU.
+**Modularity** — One copy of application behaviour. Coupling concentrates in the frame description, which every shell must follow.
+**Testability / security / safety** — Seeding, actions, input and the frame step become testable without a GPU.
+**Migration cost** — High: an estimated 400 to 600 lines per front end move, with macOS and Windows behaviour not checkable locally.
+**Best when** — Features keep arriving on all three platforms.
+**Key risks** — Regressions on platforms that cannot be run here.
+#### Option C — Ports and adapters with a renderer interface
+**Style and layer model** — Option B's core, plus ports for rendering, audio, recording and import. OpenGL, Metal, PipeWire and the rest become adapters selected at build time. Dependencies point inward.
+**Frameworks per layer** — An in-house GPU abstraction (buffers, pipelines, passes) with GL and Metal adapters.
+**Module decomposition sketch** — One renderer and pass list written against the abstraction, two GPU adapters, three window adapters, two audio adapters, one recorder adapter.
+**Quality targets / KPIs** — Can match today's speed, but Metal's shared memory and OpenGL's driver-ordered updates need different synchronisation behind one interface.
+**Modularity** — Highest: an adapter can be replaced alone. Coupling concentrates in the GPU abstraction.
+**Testability / security / safety** — A fake renderer allows full frame-loop tests; external programs start in one place.
+**Migration cost** — Very high: all three front ends are rewritten. Shaders still exist twice unless a cross-compiler, a third-party dependency, is added.
+**Best when** — More back ends are planned, such as Vulkan or an Intel Mac build.
+**Key risks** — More abstraction than one developer needs; a long period with unverified Mac rendering.
+### 4.3 Expert panel
+Four independent reviewers gave input before the candidates existed, then scored them.
+
+| Seat | Key input (condensed) | Showstoppers raised | Preferred option |
+|---|---|---|---|
+| Lead software architect | Application logic is copied three times and has drifted. Dissents if A is chosen without a binding extraction rule | B if done in one step; C at this team size | A now, B as the target |
+| Test and integration | Only the simulation core is testable. Struct layouts are unchecked. A's lead is small; wants checks on every push | B if done in one step; C without a Mac | A with the placement rule enforced |
+| Performance and resources | Confirmed D-2 by reading. Kerr tracing dominates; memory at 2x is about 293 MiB. Opposes C, and B as one rewrite | none | A now, towards B |
+| Security | Import limits and the `ffmpeg` command are local fixes in any option. Security is no reason to choose C | none | A |
+### 4.4 Trade-off matrix
+Scores are the average of the four seats, with the spread where they differ.
+
+| Criterion | Weight | A | B | C | Notes / spread |
+|---|---|---|---|---|---|
+| Migration cost and risk | 25 | 5 | 2 | 1 | Unanimous |
+| Modularity / changeability | 20 | 2 | 4.25 | 4.5 | B 4 to 5, C 4 to 5 |
+| Testability | 20 | 2 | 4 | 4.5 | C 4 to 5 |
+| Performance and resource fit | 15 | 4.75 | 4 | 3 | A 4 to 5 |
+| Interface clarity | 10 | 2.5 | 4 | 3.75 | A 2 to 3, C 3 to 4 |
+| Fit with constraints and team | 5 | 5 | 3.25 | 1.25 | B 3 to 4, C 1 to 2 |
+| Security | 5 | 3 | 3.25 | 4 | B 3 to 4 |
+| **Weighted total** | 100 | 3.41 | 3.48 | 3.14 | B leads A by 0.06; seat totals A/B/C: architect 3.40/3.65/2.85, test 3.50/3.40/2.95, performance 3.25/3.40/3.35, security 3.50/3.45/3.40 |
+### 4.5 Sensitivity
+A and B are effectively tied. Raising migration risk from 25 to 30 at the expense of modularity puts A ahead (3.56 to 3.36). If the front ends could be tested on every platform, B's migration score would rise and B would win clearly. C does not win under any small change.
+### 4.6 Decision
+Chosen: Option A — as-built layered headers under three front ends, with incremental extraction towards Option B.
+
+Reasoning: the totals do not separate A and B, so the conditional showstopper decides. Two seats reject B as a single migration because macOS and Windows behaviour cannot be checked here (§3.3), and all four seats prefer A as the starting point. Both pending features (ASR-08, ASR-09) live entirely in the macOS front end and its shaders, so B would delay them without making them simpler.
+
+Binding extraction rule: when a change touches logic that exists in more than one front end, that logic moves to a shared module with a CPU test as part of the change. Detail-design review checks this. Changes that touch only one platform's window, input or GPU code are exempt, and so are command-line options that exist on one platform only.
+
+Trade-offs accepted: duplication (D-1) remains until each piece is next changed, and front-end logic stays untestable until then.
+
+Revisit triggers: a feature that changes behaviour on all three platforms; regular access to a Mac for testing; a fourth graphics back end or an Intel Mac build (then reconsider C); a drift bug reported by a user.
+
+## 5. Static architecture
+### 5.1 Layer model
+- **Front end:** window, input, GPU resources, passes, frame loop, and today all application state.
+- **Shared modules:** platform-independent logic, plus audio modules that hide their platform's audio API.
+- **Shader sources:** GPU programs held as strings. They contain no CPU logic.
+- **Platform loader:** run-time loading of Linux libraries.
+- **Tests:** programs that exercise shared modules.
+
+| From \ To | Front end | Shared modules | Shader sources | Platform loader | Tests |
+|---|---|---|---|---|---|
+| Front end | forbidden (between front ends) | allowed | via IF only (IF-04, IF-05) | allowed (Linux only) | forbidden |
+| Shared modules | forbidden | allowed: SWC-05 to SWC-04 only | forbidden | allowed: SWC-12 only | forbidden |
+| Shader sources | forbidden | forbidden | forbidden | forbidden | forbidden |
+| Platform loader | forbidden | forbidden | forbidden | allowed | forbidden |
+| Tests | forbidden | allowed | allowed | forbidden | allowed |
+
+The baseline include graph has no violation of this matrix. D-1 is duplication, not a forbidden dependency.
+
+Rule for new work: logic that is not specific to a window system or graphics API goes in a shared module, never copied into a front end. Existing copies follow the extraction rule in §4.6.
+### 5.2 Component catalog
+Criticality is QM (no safety relevance) for every component.
+
+| SWC-ID | Component | Layer | Responsibility (one) | Owned data | Provides IF | Requires IF | Criticality | Source location | Detail-design doc |
+|---|---|---|---|---|---|---|---|---|---|
+| SWC-01 | Linux front end | Front end | Run the app on X11 and OpenGL | App state, GL resources, recorder pipe | IF-09, IF-10, IF-11 | IF-01, IF-02, IF-03, IF-04, IF-06, IF-07, IF-08 | QM | `src/main.cpp` | `docs/design/linux-glx-selection.md` |
+| SWC-02 | Windows front end | Front end | Run the app on Win32 and OpenGL | App state, GL resources | IF-10 | IF-01, IF-03, IF-04, IF-06 | QM | `src/main_win32.cpp` | none |
+| SWC-03 | macOS front end | Front end | Run the app on Cocoa and Metal | App state, Metal resources | IF-09, IF-10 | IF-01, IF-02, IF-03, IF-05, IF-06 | QM | `src/main_macos_metal.mm` | `docs/design/mac-retina-rendering.md`, `docs/design/metal-shader-check.md`, `docs/design/metal-frame-sync.md` |
+| SWC-04 | Simulation core | Shared modules | Advance massive bodies and define presets | Preset definitions, tuning constants | IF-01 | none | QM | `include/harmonices_import.hpp` (all but the importer) | `docs/design/galaxy-merger.md`, `docs/design/supernova-blast.md` |
+| SWC-05 | Universe importer | Shared modules | Turn a file, link or JSON into a preset | none | IF-02 | IF-01 | QM | `include/harmonices_import.hpp:485-612` | none |
+| SWC-06 | HUD canvas | Shared modules | Draw controls into an RGBA image and hit-test them | Image, button list | IF-03 | none | QM | `include/bitmap_hud.hpp` | none |
+| SWC-07 | GLSL shader set | Shader sources | GPU simulation and rendering for OpenGL | none | IF-04 | none | QM | `include/glsl_blackwell_shaders.hpp` | `docs/design/kerr-ray-tracer.md`, `docs/design/poisson-solver.md` |
+| SWC-08 | Metal shader set | Shader sources | GPU simulation and rendering for Metal | none | IF-05 | none | QM | `include/metal_blackwell_shaders.hpp` | same as SWC-07, plus the SWC-03 docs |
+| SWC-09 | Portable synthesizer | Shared modules | Generate and play sound on macOS and Windows | Voices, delay lines, audio queue | IF-06, IF-12 | none | QM | `include/portable_synth.hpp` | none |
+| SWC-10 | PipeWire synthesizer | Shared modules | Generate and play sound on Linux | Voices, delay lines, `pw-cat` pipe | IF-06, IF-12 | none | QM | `include/pipewire_synth.hpp` | none |
+| SWC-11 | Linux library loader | Platform loader | Load OpenGL, CUDA and NVML at run time | Library handles | IF-07 | none | QM | `include/blackwell_abi.hpp` | none |
+| SWC-12 | CUDA benchmark | Shared modules | Measure CUDA throughput | PTX program | IF-08 | IF-07 | QM | `include/cuda_ptx_benchmark.hpp` | none |
+| SWC-13 | Physics tests | Tests | Check the simulation core | none | none | IF-01 | QM | `tests/test_physics.cpp` | none |
+
+Accepted coupling: SWC-04 and SWC-05 share a header. `MassiveBody` also carries fields that only the front ends use (`trail`, `prevAngle`, `lastPluckTime`, `pulseGlow`); the front ends own those, and `mergeOneBlackHolePair` sets `pulseGlow` to flash a merger. Both should be separated if Option B's core is extracted.
+### 5.3 Component diagram
+```mermaid
+flowchart TB
+  subgraph FE[Front ends]
+    L[SWC-01 Linux]
+    W[SWC-02 Windows]
+    M[SWC-03 macOS]
+  end
+  subgraph SH[Shared modules]
+    SIM[SWC-04 Simulation]
+    IMP[SWC-05 Importer]
+    HUD[SWC-06 HUD]
+    PS[SWC-09 Portable synth]
+    PW[SWC-10 PipeWire synth]
+    CB[SWC-12 CUDA benchmark]
+  end
+  subgraph SS[Shader sources]
+    GLSL[SWC-07 GLSL]
+    MSL[SWC-08 Metal]
+  end
+  ABI[SWC-11 Library loader]
+  T[SWC-13 Physics tests]
+  L & W & M -->|IF-01| SIM
+  L & M -->|IF-02| IMP
+  L & W & M -->|IF-03| HUD
+  L & W -->|IF-04| GLSL
+  M -->|IF-05| MSL
+  L -->|IF-06| PW
+  W & M -->|IF-06| PS
+  L -->|IF-07| ABI
+  L -->|IF-08| CB
+  CB -->|IF-07| ABI
+  IMP -->|IF-01| SIM
+  T -->|IF-01| SIM
+```
+### 5.4 Frameworks and technology per layer
+| Layer | Framework / library / runtime | Version policy | Why |
+|---|---|---|---|
+| Front end | X11/GLX, Win32/WGL, Cocoa/Metal/QuartzCore | OpenGL 4.6 core; macOS 13 or later | Native window and GPU access without dependencies |
+| Shared modules | C++20 standard library; AudioQueue, waveOut, `pw-cat` | C++20 | Shipped with each platform |
+| Shader sources | GLSL 4.60, MSL | Compiled by the driver at start-up | No shader build step |
+| Platform loader | `dlopen` | System libraries | The app starts without CUDA or NVML |
+| Build and release | Make and `scripts/package-linux.sh`, `scripts/package-macos-dmg.sh`, CMake (Windows), GitHub Actions | Runner defaults; actions pinned by tag | Three packages from one workflow |
+### 5.5 Data and information view
+Nothing is saved between runs. The only output file is the MP4 recording.
+
+| Data | Owner | Location | Notes |
+|---|---|---|---|
+| Massive bodies, camera, settings | Each front end | CPU, main thread | Copied to the GPU body buffer each frame (64 bodies x 64 bytes) |
+| Particle positions and velocities | Each front end | GPU | 2 x 16 MiB; written by the CPU only when seeding |
+| Mass grid, gas field, density pyramid, potential | Each front end | GPU | 128 cubed grid; rebuilt every step |
+| Render targets | Each front end | GPU | Resized with the window |
+| HUD image | SWC-06 | CPU, copied to a texture when changed | In points on macOS |
+| Voices | SWC-09, SWC-10 | CPU, shared with the audio thread | Guarded by a mutex |
+### 5.6 Mapping to system architecture
+| SWC-ID | System element (subsystem / node / ECU / container) | Notes |
+|---|---|---|
+| SWC-01, SWC-07, SWC-10, SWC-11, SWC-12 | Linux executable `blackwell-cosmos` | plus SWC-04 to SWC-06 |
+| SWC-02, SWC-07, SWC-09 | Windows executable `BlackwellCosmos.exe` | plus SWC-04 to SWC-06; the importer is compiled but never called |
+| SWC-03, SWC-08, SWC-09 | macOS app `BlackwellCosmos.app` (arm64) | plus SWC-04 to SWC-06 |
+| SWC-13 | Developer test program `bin/test-physics` | Not shipped |
+
+## 6. Interfaces
+### 6.1 Interface catalog
+| IF-ID | Name | Provider | Consumers | Kind (call / message / event / shared data / REST / IPC / signal) | Layer crossing | Internal / external |
+|---|---|---|---|---|---|---|
+| IF-01 | Simulation API | SWC-04 | SWC-01, SWC-02, SWC-03, SWC-05, SWC-13 | call, shared data | Front end to shared | internal |
+| IF-02 | Universe import | SWC-05 | SWC-01, SWC-03 | call | Front end to shared | internal |
+| IF-03 | HUD canvas | SWC-06 | SWC-01, SWC-02, SWC-03 | call, shared data | Front end to shared | internal |
+| IF-04 | GLSL program contract | SWC-07 | SWC-01, SWC-02 | shared data | Front end to shaders | internal |
+| IF-05 | Metal program contract | SWC-08 | SWC-03 | shared data | Front end to shaders | internal |
+| IF-06 | Synthesizer API | SWC-09, SWC-10 | SWC-01, SWC-02, SWC-03 | call | Front end to shared | internal |
+| IF-07 | Linux library API | SWC-11 | SWC-01, SWC-12 | call | Down to loader | internal |
+| IF-08 | Benchmark entry | SWC-12 | SWC-01 | call | Front end to shared | internal |
+| IF-09 | Command line | SWC-01, SWC-03 | User, CI | call | Boundary | external |
+| IF-10 | Window and input | SWC-01, SWC-02, SWC-03 | User | event | Boundary | external |
+| IF-11 | Video recording | SWC-01 | `ffmpeg` | IPC (pipe) | Boundary | external |
+| IF-12 | Audio output | SWC-09, SWC-10 | Operating system | callback, IPC (pipe) | Boundary | external |
+### 6.2 Interface specifications
+#### IF-01 — Simulation API
+- **Operations / messages:** `buildBlackwellPresets()`; `stepYoshida4_3D(bodies, h, G, softening)`; `applyCoreDynamicalFriction(bodies, h)`; `mergeOneBlackHolePair(bodies, dualGalaxy, mergedPos) -> bool`; `poissonSweeps(gridDim) -> int`; `SupernovaRing::advance(dt) -> float`, `finished()`; `zeroBarycenter3D(bodies)`; `mapOrbitToKeplerHz(r, voiceOffset) -> Hz`.
+- **Data types:** `MassiveBody`, `BlackwellPreset`, `Vec3f`, `SupernovaRing`. Units are the simulation's own (G = 1); merged mass is capped at 65,000 and merged radius at 28.
+- **Pre / postconditions:** per frame, 8 substeps of motion, with core friction after each in dual-galaxy presets; then merge calls until `false`. `poissonSweeps` returns an odd count so the result ends in the first potential buffer.
+- **Error model:** no errors are reported. Values must be finite; NaN propagates.
+- **Timing:** once per frame. Cost grows with the square of the body count.
+- **Concurrency:** not thread-safe; main thread only.
+- **Versioning / compatibility:** built together with its callers.
+- **Security:** trusts its input. IF-02 must validate first.
+#### IF-02 — Universe import
+- **Operations / messages:** `importHarmonicesUniverse(arg, outPreset) -> bool`.
+- **Data types:** `arg` is a file path, a link containing `u=`, base64url or JSON. Mass is clamped to 0.01–60,000, radius to 2.5–28, colour to 0–5, voice to ±24. Position and velocity are not limited (D-5).
+- **Pre / postconditions:** on `true`, the preset has at least one body and is centred on its barycentre, unless extreme values overflow (D-5).
+- **Error model:** returns `false` with no reason; malformed bodies are skipped. The front end then starts without the import; Linux prints a warning, macOS says nothing.
+- **Timing:** once at start-up. No size limit, so a very large input can stall start-up (D-5).
+- **Concurrency:** main thread only.
+- **Versioning / compatibility:** accepts the site's body lists with a numeric or named kind.
+- **Security:** the only trust boundary for content. Target limits: 1 MB, 64 bodies, finite numbers (RSK-03).
+#### IF-03 — HUD canvas
+- **Operations / messages:** `resize(w, h)`, `beginFrame()`, `drawPanel`, `drawText`, `drawProgressBar`, `addButton(id, x, y, w, h, label, style, hoverId, pressedId, scale, leftAlign)`, `measureTextWidth(text, scale)`, `hitTest(mx, my) -> id or -1`.
+- **Data types:** `rgba` is `width x height x 4` bytes, top-left origin. All coordinates are integers in canvas units, minimum 64 x 64. **On macOS canvas units are points, never pixels.**
+- **Pre / postconditions:** `beginFrame` clears the buttons; hit tests use the last drawn layout. `resize` blanks the image but keeps the old buttons, so redraw straight after it. Mouse positions must be in canvas units.
+- **Error model:** out-of-range drawing is clipped; no errors.
+- **Timing:** redrawn only when something changes and on the frame-rate refresh, at most every 0.35 s when idle.
+- **Concurrency:** main thread only.
+- **Versioning / compatibility:** built together with its callers.
+- **Security:** no external input beyond preset titles.
+#### IF-04 — GLSL program contract
+- **Operations / messages:** 20 GLSL strings: 9 compute programs and the vertex and fragment stages of the render programs.
+- **Data types:** storage bindings 0 positions, 1 velocities, 2 bodies, 3 mass accumulator, 4 gas field, 5 density pyramid, 6 and 7 potential buffers. Other inputs are named uniforms.
+- **Pre / postconditions:** barriers between dependent dispatches are the front end's job.
+- **Error model:** a compile or link error prints a log (a message box on Windows) and exits with code 1. A misspelled uniform name is silently ignored.
+- **Timing:** compiled once at start-up.
+- **Concurrency:** GPU; ordering by the OpenGL driver.
+- **Versioning / compatibility:** GLSL 4.60. Behaviour must match IF-05.
+- **Security:** fixed strings; no external input.
+#### IF-05 — Metal program contract
+- **Operations / messages:** `kMetalSource`. Compute: `csGridClear`, `csGridDeposit`, `csGridFluidL0`, `csMgRestrict`, `csCoarseExact16`, `csMgProlong`, `csPoissonJacobi`, `csParticleStep`, `csSupernovaBlast`. Vertex: `vsFullscreen`, `vsParticles`, `vsSphere`, `vsRibbon`. Fragment: `fsKerrSpacetimeBg`, `fsParticles`, `fsSphere`, `fsRibbon`, `fsBloomBlur`, `fsComposite`, `fsHudOverlay`. **[planned]** `fsCopy`: texture 0, sampler 0.
+- **Data types:** see the binding table below. Mirrored structs: `SimParams` (80 bytes; **[planned]** 96, with `float4 display` appended, x = pixels per point), `LevelParams` (32), `BlastParams` (32), `CameraUniforms` (192), `GpuBody` (64), `RibbonInst` (48), `SphereVert` (24). `viewportOpts`: xy = viewport **in points**, z = grid on, w = Kerr mode. `postOpts`: xy = blur step in texture coordinates; z = bright-pass flag in the bloom passes and bloom strength in the composite; w = exposure (composite only).
+- **Pre / postconditions:** a pipeline's colour and depth formats must match the pass that uses it. The final potential is in the first potential buffer.
+- **Error model:** a library compile or pipeline error prints to stderr and exits with code 1. **[planned]** a missing function does the same, by name. **[planned, with Retina]** a `static_assert` on the size of every mirrored struct, on both sides; the C++ side gets a type or a named size constant where it writes raw floats today (`GpuBody`, `RibbonInst`, `SphereVert`).
+- **Timing:** compiled once at start-up.
+- **Concurrency:** command buffers run in commit order. The CPU must not write a resource that an uncompleted command buffer uses; the baseline breaks this rule (D-2).
+- **Versioning / compatibility:** behaviour must match IF-04.
+- **Security:** fixed string; no external input.
+
+| Function | Buffers | Textures and samplers |
+|---|---|---|
+| `csGridClear` | 0 accumulator, 1 count | none |
+| `csGridDeposit` | 0 positions, 1 velocities, 2 accumulator, 3 `SimParams` | none |
+| `csGridFluidL0` | 0 accumulator, 1 gas field, 2 density pyramid, 3 `SimParams` | none |
+| `csMgRestrict` | 0 density pyramid, 1 `LevelParams` | none |
+| `csCoarseExact16`, `csMgProlong` | 0 input, 1 output, 2 `LevelParams` | none |
+| `csPoissonJacobi` | 0 density pyramid, 1 potential in, 2 potential out, 3 `LevelParams` | none |
+| `csParticleStep` | 0 positions, 1 velocities, 2 bodies, 3 gas field, 4 potential, 5 `SimParams` | none |
+| `csSupernovaBlast` | 0 positions, 1 velocities, 2 `BlastParams` | none |
+| `vsParticles` | 0 positions, 1 velocities, 2 `CameraUniforms`, 3 `SimParams` | none |
+| `vsSphere` | 0 `SphereVert`, 1 `CameraUniforms`, 2 bodies | none |
+| `vsRibbon` | 0 `RibbonInst`, 1 `CameraUniforms` | none |
+| `fsKerrSpacetimeBg`, `fsSphere` | 0 `CameraUniforms`, 1 bodies | none |
+| `fsBloomBlur` | 0 `CameraUniforms` | texture 0 source, sampler 0 linear |
+| `fsComposite` | 0 `CameraUniforms` | texture 0 scene, texture 1 bloom, sampler 0 linear |
+| `fsHudOverlay` | none | texture 0 HUD, sampler 0 nearest |
+| `fsCopy` [planned] | none | texture 0 background, sampler 0 linear |
+
+#### IF-06 — Synthesizer API
+- **Operations / messages:** `start()`, `stop()`, `setMuted`, `isMuted`, `toggleMute`, `triggerPluck(freqHz, pan, velocity)`, `triggerGravitationalChirp(pan, heavy)`, `triggerSupernovaBoom(pan)`.
+- **Data types:** frequency in Hz, pan from -1 to 1, velocity from 0 to 1. Output is 48 kHz stereo.
+- **Pre / postconditions:** `start` may be called once until `stop`.
+- **Error model:** if no audio device or `pw-cat` is available, `start` must return quietly and the app runs silent. Required on Linux too: always join the thread, and stop on any write or flush error. The baseline can abort on exit instead (D-9).
+- **Timing:** triggers return after taking a short lock.
+- **Concurrency:** triggers come from the main thread; sound is generated on an audio thread or callback. Voices are guarded by a mutex, flags are atomic.
+- **Versioning / compatibility:** SWC-09 and SWC-10 offer the same calls.
+- **Security:** `pw-cat` runs from a fixed command.
+#### IF-07 — Linux library API
+- **Operations / messages:** `Gl46Api::loadGlx()` first, then `Gl46Api::loadFunctions()` once a context is current; `CudaDriverApi::load()`, `NvmlApi::init()` and `sample()`; then direct calls through the loaded pointers.
+- **Data types:** the libraries' own types, redeclared; `NvmlTelemetrySnapshot`.
+- **Pre / postconditions:** use pointers only after a successful load.
+- **Error model:** `false` if a library or symbol is missing. OpenGL is required, so the app exits; CUDA and NVML are optional.
+- **Timing:** loaded once at start-up.
+- **Concurrency:** main thread only.
+- **Versioning / compatibility:** OpenGL 4.6, CUDA driver API, `libnvidia-ml.so.1`.
+- **Security:** standard library search path, running as the user.
+#### IF-08 — Benchmark entry
+- **Operations / messages:** `runBlackwellCudaBenchmark() -> int`.
+- **Data types:** none; prints its results.
+- **Pre / postconditions:** runs before any window opens.
+- **Error model:** prints the reason and returns 1.
+- **Timing:** seconds; one-off.
+- **Concurrency:** main thread only.
+- **Versioning / compatibility:** needs an NVIDIA driver.
+- **Security:** fixed program; no external input.
+#### IF-09 — Command line
+- **Operations / messages:** Linux: `--benchmark`/`-b`, `--import`/`-i`, `--particles`, `--record`, `--seconds`, `--frames`, `--preset`, `--help`/`-h`. macOS: `--import`/`-i`, `--particles`, `--preset`; **[planned]** `--check-shaders`, `--no-retina`. Windows: none.
+- **Data types:** particles 16,384–1,048,576 (clamped); preset from 1.
+- **Pre / postconditions:** **[planned]** `--check-shaders` opens no window and starts no audio.
+- **Error model:** unknown options are ignored. Exit code 0 for a normal end, 1 for a start-up failure. On Linux without a display the benchmark runs instead and its result is returned. **[planned]** `--check-shaders` returns 0 only if every pipeline was built.
+- **Timing:** read once at start-up. CI must set a time limit, because a misspelled option starts the app.
+- **Concurrency:** not applicable.
+- **Versioning / compatibility:** existing options keep their meaning.
+- **Security:** typed by the user. `--check-shaders` takes no path.
+#### IF-10 — Window and input
+- **Operations / messages:** mouse press, drag, release and scroll; keys Esc/Q (quit) and Space (pause) everywhere, more on Linux; resize; close (by mouse on macOS: see D-8).
+- **Data types:** positions from the top-left, in window units: pixels on Linux, points on macOS, client units on Windows (the process does not declare DPI awareness).
+- **Pre / postconditions:** input is handled before the simulation step of the same frame.
+- **Error model:** unknown events go to the system's default handling. On macOS, mouse presses, releases, moves, drags and scrolls do not (D-8).
+- **Timing:** polled once per frame.
+- **Concurrency:** main thread only.
+- **Versioning / compatibility:** macOS minimum layout 320 x 240 points.
+- **Security:** local user only.
+#### IF-11 — Video recording
+- **Operations / messages:** raw RGBA frames written to `ffmpeg` at 60 frames per second of video.
+- **Data types:** window width x height x 4 bytes, bottom row first.
+- **Pre / postconditions:** the app ignores size changes while recording, so frames keep the size given to `ffmpeg`. Recording lasts `--seconds` x 60 frames (default 8 s), overrides `--frames`, runs without sound, and then ends the app.
+- **Error model:** if `ffmpeg` is missing or fails, the app still runs to the end and prints that it saved the file.
+- **Timing:** each frame waits for the pipe.
+- **Concurrency:** main thread only.
+- **Versioning / compatibility:** tries NVENC, then x264.
+- **Security:** the output path reaches a shell unescaped (D-6). It must only ever come from the user's own command line.
+#### IF-12 — Audio output
+- **Operations / messages:** AudioQueue callback (macOS), waveOut callback (Windows), pipe to `pw-cat` (Linux).
+- **Data types:** 48 kHz stereo; 32-bit float, or 16-bit on Windows.
+- **Pre / postconditions:** buffers are refilled until `stop`.
+- **Error model:** a failure must mean silence, never an exit. The Linux baseline breaks this (D-9).
+- **Timing:** refills must finish within one buffer.
+- **Concurrency:** runs on the system's audio thread or a worker thread.
+- **Versioning / compatibility:** system APIs.
+- **Security:** no external input.
+
+## 7. Dynamic architecture
+### 7.1 State machines
+#### SM-01 — Application lifecycle
+Held in the locals `running` and `paused` of each front end.
+```mermaid
+stateDiagram-v2
+  [*] --> Starting
+  [*] --> OneShot: help, benchmark, no display, shader check [planned]
+  Starting --> Running: ready
+  Starting --> Failed: start-up error
+  OneShot --> Stopped: success
+  OneShot --> Failed: error
+  Running --> Paused: pause
+  Paused --> Running: resume, detonate or fling
+  Running --> Stopping: quit, close, hidden (macOS) or frame limit
+  Paused --> Stopping: quit, close, hidden (macOS) or frame limit
+  Stopping --> Stopped
+  Failed --> [*]
+  Stopped --> [*]
+```
+| State | Meaning | Entry action | Exit action | Active components |
+|---|---|---|---|---|
+| Starting | Window, GPU, shaders, buffers, audio, presets, seeding | Read options | none | Front end and all shared modules |
+| OneShot | Do one job without a window: Linux `--help`, `--benchmark` or no display; **[planned]** macOS `--check-shaders` | Run the job | Print the result | SWC-01 with SWC-11 and SWC-12, or SWC-03 with SWC-08 |
+| Running | Simulate and draw every frame | none | none | All except SWC-12, SWC-13 |
+| Paused | Draw every frame; time stands still | none | none | Same as Running |
+| Stopping | Stop audio, finish recording, release the window | Leave the loop | none | Front end, synthesizer |
+| Failed | Exit code 1, normally with a message (§7.4) | Report | none | Front end |
+| Stopped | Process ended; exit code 0 | none | none | none |
+
+<!-- state-matrix -->
+| State \ Event | Job or start-up done | Error | Pause toggled | Detonate / fling | Preset or re-seed | Quit / close | Window hidden (macOS) | Frame limit (Linux) |
+|---|---|---|---|---|---|---|---|---|
+| Starting | → Running / first frame | → Failed / exit 1 | ignored (no input yet) | ignored (no input yet) | ignored (no input yet) | ignored (handled in the first frame) | ignored (checked when the loop starts) | ignored |
+| OneShot | → Stopped / exit 0 | → Failed / exit 1 | ignored (no window) | ignored (no window) | ignored (no window) | ignored (no window) | ignored (no window) | ignored |
+| Running | ignored (cannot occur) | error: run-time GPU errors are not checked (all front ends) | → Paused / redraw HUD | → Running / add object | → Running / reload bodies and particles | → Stopping / leave loop | → Stopping / leave loop (D-8) | → Stopping / leave loop |
+| Paused | ignored (cannot occur) | error: run-time GPU errors are not checked (all front ends) | → Running / redraw HUD | → Running / add object | → Paused / reload bodies and particles | → Stopping / leave loop | → Stopping / leave loop (D-8) | → Stopping / leave loop |
+| Stopping | → Stopped / exit 0 | error: on Linux, dead audio can abort the process (D-9) | ignored (loop ended) | ignored (loop ended) | ignored (loop ended) | ignored | ignored | ignored |
+| Failed | ignored (process ending) | ignored | ignored | ignored | ignored | ignored | ignored | ignored |
+| Stopped | ignored (process ended) | ignored | ignored | ignored | ignored | ignored | ignored | ignored |
+
+The *! FIRE BH* and *\* DETONATE* buttons and the mouse tools all resume a paused simulation. On macOS, if no drawable is available the frame is skipped after the bodies have already advanced (`mm:771`).
+#### SM-02 — Mouse interaction
+All front ends use the same three variables with nearly the same logic, so this is a candidate for the extraction rule in §4.6. The matrix describes macOS; on Linux an orbit press also forgets a remembered control (`main.cpp:982`). Derived from `pressedBtnId`, `draggingCamera` and `aimingSlingshot` (`mm:606-690`). These are three separate variables, so a second mouse button can combine them.
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> ButtonHeld: left press on a control
+  Idle --> CameraDrag: press on the scene (orbit)
+  Idle --> Aiming: press on the scene (fling)
+  ButtonHeld --> Idle: left release
+  ButtonHeld --> Aiming: right press, orbit tool
+  ButtonHeld --> CameraDrag: right press, other tools
+  CameraDrag --> ButtonHeld: left press on a control
+  Aiming --> ButtonHeld: left press on a control
+  Aiming --> CameraDrag: second press that starts a camera drag
+  CameraDrag --> Idle: release
+  Aiming --> Idle: release / launch
+```
+| State | Meaning | Entry action | Exit action | Active components |
+|---|---|---|---|---|
+| Idle | Moving highlights controls | none | none | SWC-03, SWC-06 |
+| ButtonHeld | A control is pressed | Redraw HUD | Run the action if released on the same control | SWC-03, SWC-06 |
+| CameraDrag | Dragging orbits the camera | Turn auto-spin off | none | SWC-03 |
+| Aiming | Dragging sets direction and speed; the path is previewed | Store the start point | Launch the object | SWC-03, SWC-04, SWC-06 |
+
+<!-- state-matrix -->
+| State \ Event | Left press on control | Left press on scene | Right press | Move / drag | Left release | Right release |
+|---|---|---|---|---|---|---|
+| Idle | → ButtonHeld / remember control | → CameraDrag, or Aiming with a fling tool; supernova tool detonates and stays Idle | → Aiming with the orbit tool, otherwise CameraDrag | → Idle / update highlight | ignored | ignored |
+| ButtonHeld | ignored (button already down) | ignored (button already down) | → Aiming or CameraDrag / the control stays remembered, so the next left release runs its action as well | → ButtonHeld / update highlight | → Idle / run action if on the same control | ignored |
+| CameraDrag | → ButtonHeld / stop dragging | → CameraDrag, or aim flag added with a fling tool; supernova tool detonates and keeps the state | → CameraDrag / aim flag added with the orbit tool; camera drag wins | → CameraDrag / rotate camera | → Idle / launch if also aiming, and run the action of a remembered control | → Idle, or ButtonHeld if a control is remembered / launch if also aiming |
+| Aiming | → ButtonHeld / cancel aim | → CameraDrag with the orbit tool (aim flag kept, launches on release); → Aiming / restart aim with a fling tool; supernova tool detonates and keeps the state | → Aiming / restart aim with the orbit tool; → CameraDrag with other tools (aim flag kept, launches on release) | → Aiming / update target | → Idle / launch, and run the action of a remembered control | → Idle, or ButtonHeld if a control is remembered / launch |
+### 7.2 Key sequences
+One macOS frame, as built, with the planned background pass:
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant M as SWC-03 macOS front end
+  participant S as SWC-04 Simulation
+  participant H as SWC-06 HUD
+  participant A as SWC-09 Synth
+  participant G as GPU (SWC-08)
+  M->>G: [planned] wait for the previous frame
+  U->>M: events (IF-10)
+  M->>H: hitTest in points (IF-03)
+  M->>M: resize targets if size or scale changed
+  M->>S: 8 substeps, friction, merges (IF-01)
+  M->>A: chimes, booms (IF-06)
+  M->>G: write bodies, encode compute (IF-05)
+  M->>G: [planned] background pass in points
+  M->>G: scene pass, bloom
+  M->>H: redraw if changed
+  M->>G: composite, HUD, present, commit
+```
+Shader check **[planned]**: `--check-shaders` (IF-09) → create device → compile `kMetalSource` → build every pipeline (IF-05) → print the count → exit 0. Any failure prints the name and exits 1.
+### 7.3 Concurrency and execution model
+- **Main thread:** input, simulation, HUD, command encoding, one frame at a time. Several encoded frames can be queued on the GPU.
+- **Audio:** a system callback on macOS and Windows, a worker thread on Linux. Only voices, delay lines and flags are shared.
+- **GPU:** runs behind the CPU. OpenGL drivers order buffer updates. Metal does not, so the front end must; it does not yet do so (D-2). Required behaviour: the CPU never writes what an earlier frame can still read. The proposed design (`metal-frame-sync.md`) waits for the previous frame, which adds no memory but ends the overlap between CPU and GPU work.
+### 7.4 Error handling and degradation
+- Missing GPU, shader or pipeline: message and exit code 1. Two exceptions: Linux without a display runs the benchmark, and Windows exits with 1 but no message if OpenGL functions cannot be loaded (`main_win32.cpp:355`).
+- Missing audio, NVML or `ffmpeg`: the feature is absent and the app runs on. On Linux, missing audio can still abort the app on exit (D-9).
+- Failed import: the app starts with the built-in presets.
+- Run-time GPU errors: not detected on any platform (RSK-05).
+
+## 8. KPIs and resource budgets
+### 8.1 KPIs
+Targets for macOS are proposals. **No macOS value has ever been measured.**
+
+| KPI-ID | KPI | Definition | Target | Threshold | Unit | Measurement method | Test level | Constrains SWC | Traces to |
+|---|---|---|---|---|---|---|---|---|---|
+| KPI-01 | Linux frame rate | Preset 1, 1,048,576 particles, 1560 x 920, KERR:ULTRA, no vsync, RTX 5070 Laptop | ≥ 136 (baseline 136) | ≥ 122 | fps | Two `--frames` runs of different length: extra frames divided by extra time, which removes start-up | system | SWC-01, SWC-07 | QT-01 |
+| KPI-02 | macOS Retina frame rate | Same scene at 2x on the oldest supported Mac | ≥ 60 (unmeasured) | ≥ 30 | fps | On-screen fps, vsync off, on a real Mac | system | SWC-03, SWC-08 | QT-02 |
+| KPI-03 | Retina cost | Frame time at 2x divided by frame time with `--no-retina` | ≤ 1.5 (unmeasured) | ≤ 2.0 | ratio | Same Mac, same scene, two runs | system | SWC-03, SWC-08 | QT-02 |
+| KPI-04 | macOS GPU memory | Metal's allocated size at 2x, default window | ≤ 300 (estimate 293) | ≤ 350 | MiB | HUD memory line (`currentAllocatedSize`); confirm on a Mac that it includes drawables (66 MiB of the estimate) | system | SWC-03 | QT-03 |
+| KPI-05 | Metal pipelines built | Pipelines built by `--check-shaders` over pipelines used | 100 (17 of 17) | 100 | % | macOS CI job | integration | SWC-03, SWC-08 | QT-05 |
+| KPI-06 | Physics checks | Passing checks in `make test` | 100 (40 of 40 today) | 100 | % | `make test` | unit | SWC-04 | QT-04 |
+| KPI-07 | Mirrored struct checks | Structs in IF-05 with a size assertion on both sides, out of 7 | 100 (0 today) | 100 | % | Compilation and `--check-shaders` | unit | SWC-03, SWC-08 | QT-05 |
+### 8.2 Resource budgets
+macOS, 1560 x 920 points at 2x. Memory is calculated from the buffer and texture sizes and assumes 3 drawables.
+
+| SWC-ID | CPU | GPU memory | Latency share | Storage | Network | Notes |
+|---|---|---|---|---|---|---|
+| SWC-03 and SWC-04 CPU work | main thread | 0 MiB | proposed 3 ms | none | none | Steps, encoding, HUD redraw; added to GPU time by frame synchronisation |
+| SWC-03 simulation buffers | main thread | 123 MiB | proposed 4 ms | none | none | Includes bodies and ribbons |
+| SWC-03 HDR, depth and bloom at pixels | main thread | 88 MiB | proposed 4 ms | none | none | 22 MiB at 1x |
+| SWC-08 background at points [planned] | none | 11 MiB | proposed 3 ms | none | none | Does not grow with scale |
+| SWC-06 HUD texture | main thread, when changed | 5 MiB | proposed 0.5 ms | none | none | In points |
+| SWC-03 drawables | none | 66 MiB | proposed 1 ms | none | none | 16 MiB at 1x |
+| **Total** | one core | 293 MiB | 15.5 ms | none | none | Within QT-03. Shares are proposals, not measurements; they leave about 1 ms of a 16.7 ms frame. Only the 30 fps threshold is required |
+
+## 9. Cross-cutting concerns
+### 9.1 Security
+One process with the user's rights, no network. The only untrusted content is `--import` (D-5). On Linux the app may restart itself once with the NVIDIA driver selected (`main.cpp:289-294`). External programs: `pw-cat` with a fixed command and `ffmpeg` with the user's path (D-6). No link or file type opens the app; adding one would make the command line untrusted and requires fixing D-5 and D-6 first. Release: actions are pinned by tag, not commit, and one job can write releases; downloads have no published checksums and the macOS app is not notarized.
+### 9.2 Safety (freedom from interference, if mixed criticality)
+Not applicable: no safety function.
+### 9.3 Logging, observability, diagnostics
+Start-up information and errors go to standard output and error, or a message box on Windows shader errors. The HUD shows frame rate and memory, and on Linux with NVIDIA also load, temperature and power.
+### 9.4 Configuration and variants
+Command-line options at start-up and HUD settings while running; nothing is saved. Variants are chosen by which front-end file is compiled.
+### 9.5 Error-reporting conventions
+Shared modules return `bool` or do nothing; they never exit. Only front ends exit. Fatal messages name the thing that failed; the one silent exit is noted in §7.4.
+
+## 10. Traceability
+### 10.1 Requirements → components
+| ASR-ID | SWC-ID(s) | IF-ID(s) | KPI-ID(s) |
+|---|---|---|---|
+| ASR-01 | SWC-01, SWC-02, SWC-03, SWC-11 | IF-04, IF-05, IF-07, IF-10 | KPI-01, KPI-02; Windows speed is unmeasured (no Windows machine available) |
+| ASR-02 | SWC-04, SWC-07, SWC-08 | IF-01, IF-04, IF-05 | KPI-01, KPI-06 |
+| ASR-03 | SWC-07, SWC-08 | IF-04, IF-05 | KPI-01, KPI-02 |
+| ASR-04 | SWC-01, SWC-02, SWC-03, SWC-04, SWC-06 | IF-01, IF-03, IF-10 | KPI-06 |
+| ASR-05 | SWC-09, SWC-10 | IF-06, IF-12 | none: heard, not measured |
+| ASR-06 | SWC-05 | IF-02, IF-09 | none yet (RSK-03) |
+| ASR-07 | SWC-01, SWC-11, SWC-12 | IF-07, IF-08, IF-09, IF-11 | none: optional tools |
+| ASR-08 | SWC-03, SWC-08 | IF-03, IF-05, IF-09, IF-10 | KPI-02, KPI-03, KPI-04, KPI-07 |
+| ASR-09 | SWC-03, SWC-08 | IF-05, IF-09 | KPI-05, KPI-07 |
+| ASR-10 | SWC-03 | IF-05 | none: verified by review (§11) |
+
+SWC-13 exists for QT-04.
+### 10.2 System elements → components
+See §5.6.
+### 10.3 Components → detail design
+| SWC-ID | Detail-design doc | Status |
+|---|---|---|
+| SWC-01 | `docs/design/linux-glx-selection.md` | reviewed |
+| SWC-03, SWC-08 | `docs/design/mac-retina-rendering.md` | proposed; waits for this document |
+| SWC-03 | `docs/design/metal-shader-check.md` | proposed; waits for this document |
+| SWC-03 | `docs/design/metal-frame-sync.md` | proposed; waits for this document |
+| SWC-04 | `docs/design/galaxy-merger.md`, `docs/design/supernova-blast.md` | reviewed |
+| SWC-07, SWC-08 | `docs/design/kerr-ray-tracer.md`, `docs/design/poisson-solver.md` | reviewed |
+| SWC-02, SWC-05, SWC-06, SWC-09, SWC-10, SWC-11, SWC-12, SWC-13 | none | Written when next changed |
+
+## 11. Verification criteria
+| Item | How it is verified | Where |
+|---|---|---|
+| IF-01 | `make test` | Any machine |
+| IF-02 | Import a file, a link and malformed input | Linux; no automated test yet |
+| IF-03, IF-10, SM-02 | On Linux by use; on a Mac, click each control and aim at the window's corners at 1x and 2x | Manual |
+| IF-04 | Start with `--frames 5` on each preset | Linux with a GPU |
+| IF-05, IF-09, OneShot state | `--check-shaders` returns 0 and reports every pipeline: 16 when the check is added, 17 once `fsCopy` exists | macOS CI |
+| IF-05 struct sizes | `static_assert` in C++ (build) and in MSL (`--check-shaders`) | macOS CI |
+| IF-05 CPU write rule | Code review: no CPU write to a shared resource before the wait; then repeated re-seeding on a Mac | Review, manual |
+| IF-06, IF-12 | Listen; start with no audio device | Manual |
+| IF-07, IF-08 | `--benchmark`; start on the Intel GPU | Linux |
+| IF-11 | Record a clip and play it | Linux |
+| SM-01 | `--frames` ends with code 0; pause, resume, detonate while paused, quit | Linux; manual on macOS |
+| KPIs | As in §8.1. The shader check cannot find wrong images or a pipeline used in a mismatched pass, so a manual run on a Mac is still needed | see §8.1 |
+
+## 12. Risks and open questions
+| RSK-ID | Risk | Likelihood | Impact | Mitigation | Owner |
+|---|---|---|---|---|---|
+| RSK-01 | D-2: flicker or corrupted seeding on macOS; slower Retina frames make it more likely | medium | medium | Fix frame synchronisation in its own design before enabling Retina | SWC-03 |
+| RSK-02 | Retina is too slow on older Macs | medium | medium | Background stays in points; `--no-retina`; measure on a real Mac | SWC-03 |
+| RSK-03 | D-5: a large or extreme import hangs the app or produces NaN | low | medium | Add the limits in IF-02 | SWC-05 |
+| RSK-04 | D-1 and D-4: platforms drift further apart | high | medium | Placement rule in §5.1; the binding extraction rule in §4.6, checked in detail-design review | all front ends |
+| RSK-05 | Run-time GPU errors go unnoticed | low | medium | Check command-buffer status when frame synchronisation is added | SWC-03 |
+| RSK-06 | A changed GitHub action alters a release | low | high | Pin actions to commits | release workflow |
+| RSK-08 | D-8: the macOS close button does not work, or minimising quits | medium | medium | Confirm on a Mac, then pass mouse events the app does not use to the system | SWC-03 |
+| RSK-09 | D-9: crash on exit on Linux without working audio | medium | medium | Always join the audio thread; stop on flush errors | SWC-10 |
+| RSK-10 | The Windows audio callback calls `waveOutWrite`, which may deadlock on some systems (not verified) | low | medium | Check the documentation when SWC-09 is next changed | SWC-09 |
+| RSK-07 | D-6: a quote in the recording path breaks or alters the command | low | low | Start `ffmpeg` without a shell | SWC-01 |
+
+| OQ-ID | Open question | Blocks? | Needed by |
+|---|---|---|---|
+| OQ-01 | Which MacBook Pro must be supported, and can someone test on it? | no | KPI-02, KPI-03 |
+| OQ-02 | Are the missing Windows features (chimes, options) intended? | no | Next Windows change |
+| OQ-04 | Must Intel MacBook Pros be supported (A-03)? | no | Any Intel Mac work |
+| OQ-03 | Should tests and the shader check run on every push? | no | Next CI change |
+
+## 13. Handoff to detail design
+| Order | SWC-ID | Must honour (IFs, layer rules, SM states, KPI budgets) | Notes |
+|---|---|---|---|
+| 1 | SWC-03, SWC-08 | IF-05 error model, IF-09, OneShot state, KPI-05 | `metal-shader-check.md`: no window, no audio; missing functions reported by name |
+| 2 | SWC-03 | IF-05 concurrency rule, §7.3 | `metal-frame-sync.md`: bodies, ribbons, HUD texture and re-seeding |
+| 3 | SWC-03, SWC-08 | IF-03 and IF-10 stay in points; IF-05 `display` and `fsCopy`; KPI-02 to KPI-04, KPI-07 | `mac-retina-rendering.md` |
+
+## 14. Standards conformance map
+| Standard item | Satisfied by § |
+|---|---|
+| ASPICE SWE.2 v4.0 BP1 Specify static aspects | §5, §6 |
+| ASPICE SWE.2 v4.0 BP2 Specify dynamic aspects | §7 |
+| ASPICE SWE.2 v4.0 BP3 Analyze software architecture | §4, §8 |
+| ASPICE SWE.2 v4.0 BP4 Consistency and bidirectional traceability | §10, §11 (requirements are reconstructed, §1.3) |
+| ASPICE SWE.2 v4.0 BP5 Communicate agreed architecture | Revision history, §13 |
+| IEEE 42010 stakeholders and concerns | §2 |
+| IEEE 42010 viewpoints / views | §5, §6, §7, §5.6 |
+| IEEE 42010 correspondences | §10 |
+| IEEE 42010 decisions and rationale | §4.6 |
+| IEEE 1016 viewpoints | §1.3, §5.1, §5.2, §5.5, §6, §7.1, §7.2, §8.2 |
+
+## Review
+### Review — rev 1 — 2026-12-25
+Verdict: changes-requested
+Board: lead software architect; modularity, interfaces and code conformance; dynamic behaviour and performance
+Checker: OK
+Summary: The structure, dependency rules, decision and memory budget hold up against the code. Four claims did not: the mouse state matrix, the audio error model on Linux, the latency budget and the list of mirrored structs. All needed document corrections only.
+
+| ID | Lens | Severity | Finding | Evidence | Required change |
+|---|---|---|---|---|---|
+| SR1-1 | E | Blocking | SM-02 kept Aiming where a second press starts a camera drag, which then wins | `mm:621-633`, `mm:662-668` | Correct the cells |
+| SR1-2 | D, E | Blocking | Linux audio failure can abort the app; the document said it is silent. Reproduced by two reviewers | `pipewire_synth.hpp:39-46`, `:191-198` | Record a deviation; state the required behaviour |
+| SR1-3 | F | Blocking | The latency budget had no CPU share although frames will wait for the GPU | §7.3, §8.2 | Add a CPU row |
+| SR1-4 | D | Blocking | `RibbonInst` and `SphereVert` missing from IF-05; `GpuBody` has no C++ type to assert | `mm:762-767`, `mm:914-920` | List them; make the size check possible |
+| SR1-5 | E | Advisory | SM-02 diagram and one release cell incomplete; all front ends share the logic | `mm:614-644` | Complete and relabel |
+| SR1-6 | D | Advisory | IF-03, IF-05, IF-07 and IF-10 lacked details | reviewers' tables | Complete the specifications |
+| SR1-7 | C | Advisory | Front-end state inside `MassiveBody` not named as coupling | `harmonices_import.hpp:31-34` | Name it |
+| SR1-8 | A, B, I | Advisory | Frame synchronisation untraced; extraction rule unclear for one-platform options; seat totals missing; Intel question missing | §3.1, §4.4, §4.6, §12 | Add them |
+| SR1-9 | E, F | Advisory | Windows audio callback may deadlock; Windows speed has no KPI | `portable_synth.hpp`, §8.1 | Record both |
+
+Conditions carried into detail design: SWC-03 and SWC-08, `static_assert` belongs to the Retina change; SWC-03, the wait comes before event handling.
+
+### Review — rev 2 — 2026-12-25
+Verdict: approved
+Board: modularity, interfaces and code conformance; dynamic behaviour and performance (the architect seat had no blocking finding on rev 1)
+Checker: OK
+Summary: All blocking findings are resolved and match the code. Two wording advisories were applied (right release with a remembered control; IF-06 error model).
+
+Prior findings: SR1-1 to SR1-9 resolved.
+Conditions carried into detail design: unchanged from rev 1.
+
+## Response to review
+| Finding ID | Decision (accepted / partial / rejected) | Change made or evidence for rejection |
+|---|---|---|
+| SR1-1 | accepted | SM-02 matrix and diagram corrected |
+| SR1-2 | accepted | D-9, RSK-09, IF-06, IF-12, §7.4 and SM-01 updated |
+| SR1-3 | accepted | CPU row added; GPU shares reduced; 60 fps marked as a proposal |
+| SR1-4 | accepted | IF-05, D-3 and KPI-07 updated; C++ types or named size constants planned |
+| SR1-5 | accepted | Diagram, cells and label updated |
+| SR1-6 | accepted | Binding table, field meanings, signatures, load order and units added |
+| SR1-7 | accepted | Added to accepted coupling in §5.2 |
+| SR1-8 | accepted | ASR-10, seat totals, exemption and OQ-04 added |
+| SR1-9 | accepted | RSK-10 added; Windows noted as unmeasured in §10.1 |
+
+## Revision history
+- 2026-12-25 rev 1: created (as-built); corrected after panel round 2 before review
+- 2026-12-25 rev 1: reviewed — changes requested (SR1-1 to SR1-4)
+- 2026-12-25 rev 2: revised against all nine findings
+- 2026-12-25 rev 2: reviewed — approved

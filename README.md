@@ -11,7 +11,7 @@
 3. **3D Compressible Gas & Shock Heating (`GAS SHOCK:ON`):**
    Grid-based (particle-in-cell style) gas with polytropic $\gamma = 5/3$ pressure and Von Neumann–Richtmyer artificial viscosity where the flow compresses ($\nabla \cdot \vec{u} < 0$). Shocked gas glows cyan to violet; temperature is a unitless visual scale, not kelvin.
 4. **Interactive Sandbox Weapons & 48 kHz Polyphonic Audio:**
-   Click-and-drag in 3D space (with live 52-step curved trajectory preview) to sling **Rogue Spinning Kerr Black Holes** or **Magnetar Pulsars**, or detonate **supernovae** whose blast front follows the Sedov–Taylor law $R \propto t^{2/5}$, paired with 48 kHz stereo Keplerian modal chimes, gravitational-wave chirps, and shock booms (CoreAudio on macOS, WinMM on Windows, PipeWire on Linux).
+   Click-and-drag in 3D space (with live 52-step curved trajectory preview) to sling **Rogue Spinning Kerr Black Holes** or **Magnetar Pulsars**, or detonate **supernovae** whose blast front follows the Sedov–Taylor law $R \propto t^{2/5}$, paired with 48 kHz stereo gravitational-wave chirps and shock booms (CoreAudio on macOS, WinMM on Windows, PipeWire on Linux), plus Keplerian modal chimes on macOS and Linux.
 
 ---
 
