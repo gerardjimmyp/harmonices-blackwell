@@ -25,8 +25,10 @@ test: tests/*.cpp include/*.hpp
 	@mkdir -p bin
 	$(CXX) $(CXXFLAGS) tests/test_physics.cpp -o bin/test-physics
 	$(CXX) $(CXXFLAGS) tests/test_audio_shutdown.cpp -o bin/test-audio
+	$(CXX) $(CXXFLAGS) tests/test_recorder.cpp -o bin/test-recorder
 	./bin/test-physics
 	./bin/test-audio
+	./bin/test-recorder
 
 clean:
 	rm -rf bin

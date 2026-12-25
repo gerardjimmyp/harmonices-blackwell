@@ -1,19 +1,19 @@
 # Blackwell Cosmos — Software Architecture
 
 Status: approved
-Revision: 3
-Date: 2026-12-25
+Revision: 4
+Date: 2026-12-26
 Mode: change (baseline as-built, rev 2)
 System architecture: reconstructed — see §1.3
 Standard: ASPICE SWE.2 (work product 04-04 Software architectural design) with IEEE 42010 / IEEE 1016 conformance map (§14)
 Phase gate: detail design and implementation are blocked until Status: approved.
 
 ## Executive summary
-Blackwell Cosmos is a single-process desktop GPU sandbox with three native front ends (Linux, Windows, macOS) over shared C++ headers and two shader sets. This document describes the structure of the code: 14 components and 13 interfaces in five layers, with dependencies pointing down only. The counts include revision 3.
+Blackwell Cosmos is a single-process desktop GPU sandbox with three native front ends (Linux, Windows, macOS) over shared C++ headers and two shader sets. This document describes the structure of the code: 15 components and 14 interfaces in five layers, with dependencies pointing down only. The counts include revision 4.
 
 **Decision:** keep this structure (Option A), and move shared logic out of the front ends one piece at a time towards a common core (Option B). Option B scores slightly higher on paper (3.48 against 3.41), but adopting it in one step would rewrite macOS and Windows code that cannot be tested here.
 
-**Top targets:** at least 122 fps on the Linux reference machine, at least 30 fps on a Retina Mac, every Metal pipeline built in CI. **Top risk:** macOS behaviour and speed have never been observed on a real Mac. Revision 3 covers bug fixes in audio shutdown, imports, Windows chimes and options, and macOS window handling (§13).
+**Top targets:** at least 122 fps on the Linux reference machine, at least 30 fps on a Retina Mac, every Metal pipeline built in CI. **Top risk:** macOS behaviour and speed have never been observed on a real Mac. Revision 3 covers bug fixes in audio shutdown, imports, Windows chimes and options, and macOS window handling; revision 4 adds video recording at a chosen size, up to 4K, on Linux (§13).
 
 ## 1. Introduction
 ### 1.1 Purpose and scope
@@ -24,7 +24,7 @@ Blackwell Cosmos is a desktop GPU astrophysics sandbox: one process, one window,
 ### 1.3 Upstream inputs
 No system architecture or requirements document exists. The context is reconstructed from `README.md`, `CMakeLists.txt`, `Makefile`, `scripts/`, the release workflow and the code. Requirement IDs (ASR-nn) are assigned here.
 ### 1.4 As-built basis
-Baseline: commit `18208c2` on `fix/physics-claims`. Read through entry points, the include graph, shader entry points and the frame loops. **Covered deeply:** SWC-03, SWC-08 and what they use (the pending features touch them). **Catalogue level:** SWC-01, SWC-02, SWC-07, SWC-09 to SWC-12.
+Baseline: commit `18208c2` on `fix/physics-claims`. Read through entry points, the include graph, shader entry points and the frame loops. **Covered deeply:** SWC-03, SWC-08 and what they use (the pending features touch them). **Catalogue level:** SWC-01, SWC-02, SWC-07, SWC-09 to SWC-12. **[planned r4]** marks behaviour added by revision 4 (video recording); its baseline is commit `d65f0e2`.
 
 Items marked **[planned]** are not in the baseline. They are the interface changes this document authorises. Those of revision 2 (shader check, frame wait, Retina) were implemented in `1d9c796` and `1a1c7f0`. Those of revision 3 are marked **[planned r3]**; they are now in the code, but the macOS and Windows parts have not been run. They resolve D-5, D-8, D-9 and part of D-1.
 
@@ -39,7 +39,7 @@ Deviations from the intended structure:
 | D-3 | **Resolved in `1d9c796`** (size assertions; `SphereVert` follows in revision 3). CPU structs that mirror shader structs are kept in step by hand, with no size or offset check | `mm:169-194`, `metal_blackwell_shaders.hpp:15-47`; raw float writes for bodies `mm:762-767` and ribbons `mm:914-920` |
 | D-4 | Physics and rendering are written twice, in GLSL and MSL, with no parity test. One known difference: minimum particle size 1.15 versus 1.2 pixels | `glsl_blackwell_shaders.hpp:996`, `vsParticles` in `metal_blackwell_shaders.hpp` |
 | D-5 | The importer has no limits on file size, body count or number range, and shares a header with the simulation | `harmonices_import.hpp:520-611` |
-| D-6 | The `--record` path is pasted into a shell command unescaped | `main.cpp:710-715` |
+| D-6 | **[fix planned r4: SWC-15 starts `ffmpeg` without a shell]** The `--record` path is pasted into a shell command unescaped | `main.cpp:710-715` |
 | D-8 | On macOS, mouse presses, releases, moves, drags and scrolls are never passed on to the system, so the title-bar buttons may not respond; and the loop ends when the window is not visible, so hiding or minimising it quits the app. Found by reading; needs a check on a Mac | `mm:600`, `mm:611-678` |
 | D-9 | On Linux, if `pw-cat` is missing or dies, the audio thread clears `running_` itself, so `stop()` returns without joining it and the program can abort on exit. Flush errors are ignored, so the thread can also spin. Reproduced with the header alone | `pipewire_synth.hpp:39-46`, `:192-198` |
 | D-7 | **Resolved in `1d9c796`** (names checked, check mode opens no window). On macOS, missing shader functions are not checked by name, and shaders compile after the window opens | `mm:275`, `mm:299-300`, `mm:246-272` |
@@ -64,6 +64,7 @@ Deviations from the intended structure:
 | ASR-05 | README, audio | Play 48 kHz stereo sound driven by the simulation | Needs its own thread or callback |
 | ASR-06 | README, import | Load harmonices.app universes from a file, link or JSON (Windows from revision 3) | The only untrusted input |
 | ASR-07 | README, usage | Offer a CUDA benchmark and MP4 recording on Linux | Optional libraries and external programs |
+| ASR-11 | User request 2026-12-26 | Record video on Linux at a chosen size, at least 3840x2160, whatever the screen or window size, at 60 frames per second of video with no frame lost **[planned r4]** | Scene size separate from window size |
 | ASR-08 | User request 2026-12-25 | Render at full Retina resolution on MacBook Pro without tracing the background at that resolution | Separates points from pixels across the front end |
 | ASR-09 | User request 2026-12-25 | Detect Metal shader errors in the GitHub build | Needs a mode that starts no window |
 | ASR-10 | Derived from ASR-08 and D-2 | On macOS, never overwrite data an earlier frame still uses | Constrains the whole frame loop |
@@ -165,7 +166,7 @@ Revisit triggers: a feature that changes behaviour on all three platforms; regul
 ## 5. Static architecture
 ### 5.1 Layer model
 - **Front end:** window, input, GPU resources, passes, frame loop, and today all application state.
-- **Shared modules:** platform-independent logic, plus audio modules that hide their platform's audio API.
+- **Shared modules:** platform-independent logic, plus modules that hide one platform facility: audio (SWC-09, SWC-10) and, **[planned r4]**, the external video encoder (SWC-15).
 - **Shader sources:** GPU programs held as strings. They contain no CPU logic.
 - **Platform loader:** run-time loading of Linux libraries.
 - **Tests:** programs that exercise shared modules.
@@ -186,7 +187,7 @@ Criticality is QM (no safety relevance) for every component.
 
 | SWC-ID | Component | Layer | Responsibility (one) | Owned data | Provides IF | Requires IF | Criticality | Source location | Detail-design doc |
 |---|---|---|---|---|---|---|---|---|---|
-| SWC-01 | Linux front end | Front end | Run the app on X11 and OpenGL | App state, GL resources, recorder pipe | IF-09, IF-10, IF-11 | IF-01, IF-02, IF-03, IF-04, IF-06, IF-07, IF-08; IF-13 [planned r3] | QM | `src/main.cpp` | `docs/design/linux-glx-selection.md` |
+| SWC-01 | Linux front end | Front end | Run the app on X11 and OpenGL | App state, GL resources | IF-09, IF-10 | IF-01, IF-02, IF-03, IF-04, IF-06, IF-07, IF-08; IF-13 [planned r3]; IF-14 [planned r4] | QM | `src/main.cpp` | `docs/design/linux-glx-selection.md`, `docs/design/video-recording.md` |
 | SWC-02 | Windows front end | Front end | Run the app on Win32 and OpenGL | App state, GL resources | IF-10; IF-09 [planned r3] | IF-01, IF-03, IF-04, IF-06; IF-02, IF-13 [planned r3] | QM | `src/main_win32.cpp` | none |
 | SWC-03 | macOS front end | Front end | Run the app on Cocoa and Metal | App state, Metal resources | IF-09, IF-10 | IF-01, IF-02, IF-03, IF-05, IF-06; IF-13 [planned r3] | QM | `src/main_macos_metal.mm` | `docs/design/mac-retina-rendering.md`, `docs/design/metal-shader-check.md`, `docs/design/metal-frame-sync.md` |
 | SWC-04 | Simulation core | Shared modules | Advance massive bodies and define presets | Preset definitions, tuning constants | IF-01 | none | QM | `include/harmonices_import.hpp` (all but the importer) | `docs/design/galaxy-merger.md`, `docs/design/supernova-blast.md` |
@@ -198,8 +199,9 @@ Criticality is QM (no safety relevance) for every component.
 | SWC-10 | PipeWire synthesizer | Shared modules | Generate and play sound on Linux | Voices, delay lines, `pw-cat` pipe | IF-06, IF-12 | none | QM | `include/pipewire_synth.hpp` | none |
 | SWC-11 | Linux library loader | Platform loader | Load OpenGL, CUDA and NVML at run time | Library handles | IF-07 | none | QM | `include/blackwell_abi.hpp` | none |
 | SWC-12 | CUDA benchmark | Shared modules | Measure CUDA throughput | PTX program | IF-08 | IF-07 | QM | `include/cuda_ptx_benchmark.hpp` | none |
-| SWC-13 | CPU tests | Tests | Check shared modules without a window or GPU | none | none | IF-01; **[planned r3]** IF-02, IF-06, IF-13 | QM | `tests/` | none |
+| SWC-13 | CPU tests | Tests | Check shared modules without a window or GPU | none | none | IF-01; **[planned r3]** IF-02, IF-06, IF-13; **[planned r4]** IF-14 | QM | `tests/` | none |
 | SWC-14 | Common options [planned r3] | Shared modules | Parse the options every front end shares | none | IF-13 | none | QM | `include/app_options.hpp` | `docs/design/shared-front-end-logic.md` |
+| SWC-15 | Video recorder [planned r4] | Shared modules | Turn RGBA frames into an MP4 file through `ffmpeg` | `ffmpeg` process and pipe | IF-14, IF-11 | none | QM | `include/video_recorder.hpp` (Linux only, like SWC-10) | `docs/design/video-recording.md` |
 
 Accepted coupling: SWC-04 and SWC-05 share a header. `MassiveBody` also carries fields that only the front ends use (`trail`, `prevAngle`, `lastPluckTime`, `pulseGlow`); in the baseline the front ends own them. **[planned r3]** SWC-04 owns `prevAngle`, `lastPluckTime` and `pulseGlow` through `updateOrbitChimes`; front ends set only a new body's first glow and keep `trail`. Both should be separated if Option B's core is extracted.
 ### 5.3 Component diagram
@@ -242,6 +244,9 @@ flowchart TB
   L & W & M -->|IF-13| OPT
   T -->|IF-13| OPT
   W -->|IF-02| IMP
+  REC[SWC-15 Video recorder]
+  L -->|IF-14| REC
+  T -->|IF-14| REC
 ```
 ### 5.4 Frameworks and technology per layer
 | Layer | Framework / library / runtime | Version policy | Why |
@@ -268,6 +273,7 @@ Nothing is saved between runs. The only output file is the MP4 recording.
 | SWC-01, SWC-07, SWC-10, SWC-11, SWC-12 | Linux executable `blackwell-cosmos` | plus SWC-04 to SWC-06 |
 | SWC-02, SWC-07, SWC-09 | Windows executable `BlackwellCosmos.exe` | plus SWC-04 to SWC-06; the importer is called from revision 3 on |
 | SWC-14 | All three executables [planned r3] | none |
+| SWC-15 | Linux executable [planned r4] | `ffmpeg` |
 | SWC-03, SWC-08, SWC-09 | macOS app `BlackwellCosmos.app` (arm64) | plus SWC-04 to SWC-06 |
 | SWC-13 | Developer test programs `bin/test-physics` and, on Linux, `bin/test-audio` [planned r3] | Not shipped |
 
@@ -285,9 +291,10 @@ Nothing is saved between runs. The only output file is the MP4 recording.
 | IF-08 | Benchmark entry | SWC-12 | SWC-01 | call | Front end to shared | internal |
 | IF-09 | Command line | SWC-01, SWC-03; SWC-02 [planned r3] | User, CI | call | Boundary | external |
 | IF-10 | Window and input | SWC-01, SWC-02, SWC-03 | User | event | Boundary | external |
-| IF-11 | Video recording | SWC-01 | `ffmpeg` | IPC (pipe) | Boundary | external |
+| IF-11 | Video recording | SWC-15 (SWC-01 until r4) | `ffmpeg` | IPC (pipe) | Boundary | external |
 | IF-12 | Audio output | SWC-09, SWC-10 | Operating system | callback, IPC (pipe) | Boundary | external |
 | IF-13 | Common options [planned r3] | SWC-14 | SWC-01, SWC-02, SWC-03, SWC-13 | call | Front end to shared | internal |
+| IF-14 | Recorder API [planned r4] | SWC-15 | SWC-01, SWC-13 | call | Front end to shared | internal |
 ### 6.2 Interface specifications
 #### IF-01 — Simulation API
 - **Operations / messages:** `buildBlackwellPresets()`; `stepYoshida4_3D(bodies, h, G, softening)`; `applyCoreDynamicalFriction(bodies, h)`; `mergeOneBlackHolePair(bodies, dualGalaxy, mergedPos) -> bool`; `poissonSweeps(gridDim) -> int`; `SupernovaRing::advance(dt) -> float`, `finished()`; `zeroBarycenter3D(bodies)`; `mapOrbitToKeplerHz(r, voiceOffset) -> Hz`; **[planned r3]** `updateOrbitChimes(bodies, simTime, wallDt, pluck)`, which calls `pluck(freqHz, pan, velocity)` for each spoke crossing and maintains `prevAngle`, `lastPluckTime` and the decay of `pulseGlow`. Crossings are measured around body 0, `simTime` is in simulation time units and `wallDt` in seconds. Call once per frame after merges, and not while paused.
@@ -323,7 +330,7 @@ Nothing is saved between runs. The only output file is the MP4 recording.
 - **Error model:** a compile or link error prints a log (a message box on Windows) and exits with code 1. A misspelled uniform name is silently ignored.
 - **Timing:** compiled once at start-up.
 - **Concurrency:** GPU; ordering by the OpenGL driver.
-- **Versioning / compatibility:** GLSL 4.60. Behaviour must match IF-05.
+- **Versioning / compatibility:** GLSL 4.60. Behaviour must match IF-05. **[planned r4]** `uDisplayScale` (default 1.0) multiplies the particle size, like `display` in IF-05; a front end that never sets it is unaffected.
 - **Security:** fixed strings; no external input.
 #### IF-05 — Metal program contract
 - **Operations / messages:** `kMetalSource`. Compute: `csGridClear`, `csGridDeposit`, `csGridFluidL0`, `csMgRestrict`, `csCoarseExact16`, `csMgProlong`, `csPoissonJacobi`, `csParticleStep`, `csSupernovaBlast`. Vertex: `vsFullscreen`, `vsParticles`, `vsSphere`, `vsRibbon`. Fragment: `fsKerrSpacetimeBg`, `fsParticles`, `fsSphere`, `fsRibbon`, `fsBloomBlur`, `fsComposite`, `fsHudOverlay`. **[planned]** `fsCopy`: texture 0, sampler 0.
@@ -382,17 +389,17 @@ Nothing is saved between runs. The only output file is the MP4 recording.
 - **Versioning / compatibility:** needs an NVIDIA driver.
 - **Security:** fixed program; no external input.
 #### IF-09 — Command line
-- **Operations / messages:** Linux: `--benchmark`/`-b`, `--import`/`-i`, `--particles`, `--record`, `--seconds`, `--frames`, `--preset`, `--help`/`-h`. macOS: `--import`/`-i`, `--particles`, `--preset`; **[planned]** `--check-shaders`, `--no-retina`. Windows: none in the baseline; **[planned r3]** `--import`/`-i`, `--particles`, `--preset`.
-- **Data types:** particles 16,384–1,048,576 (clamped); preset from 1.
+- **Operations / messages:** Linux: `--benchmark`/`-b`, `--import`/`-i`, `--particles`, `--record`, `--seconds`, `--frames`, `--preset`, `--help`/`-h`; **[planned r4]** `--size WxH`. macOS: `--import`/`-i`, `--particles`, `--preset`; **[planned]** `--check-shaders`, `--no-retina`. Windows: none in the baseline; **[planned r3]** `--import`/`-i`, `--particles`, `--preset`.
+- **Data types:** particles 16,384–1,048,576 (clamped); preset from 1. **[planned r4]** `--size`: width and height, even numbers from 320 to 4096 (the H.264 limit of NVENC); used only with `--record`.
 - **Pre / postconditions:** **[planned]** `--check-shaders` opens no window and starts no audio.
-- **Error model:** unknown options are ignored. Exit code 0 for a normal end, 1 for a start-up failure. On Linux without a display the benchmark runs instead and its result is returned. **[planned]** `--check-shaders` returns 0 only if every pipeline was built.
+- **Error model:** unknown options are ignored. Exit code 0 for a normal end, 1 for a start-up failure. On Linux without a display the benchmark runs instead and its result is returned. **[planned]** `--check-shaders` returns 0 only if every pipeline was built. **[planned r4]** An invalid `--size`, `--size` without `--record`, a recorder that cannot start, or a recording that fails, prints the reason and returns 1. `--record` without a display also returns 1 instead of running the benchmark.
 - **Timing:** read once at start-up. CI must set a time limit, because a misspelled option starts the app.
 - **Concurrency:** not applicable.
 - **Versioning / compatibility:** existing options keep their meaning.
 - **Security:** typed by the user. `--check-shaders` takes no path.
 #### IF-10 — Window and input
 - **Operations / messages:** mouse press, drag, release and scroll; keys Esc/Q (quit) and Space (pause) everywhere, more on Linux; resize; close (by mouse on macOS: see D-8).
-- **Data types:** positions from the top-left, in window units: pixels on Linux, points on macOS, client units on Windows (the process does not declare DPI awareness).
+- **Data types:** positions from the top-left, in window units: pixels on Linux, points on macOS, client units on Windows (the process does not declare DPI awareness). **[planned r4]** While recording with `--size`, the app asks for a window with the video's proportions and shows the whole scene scaled to the window, with the controls on top. If the desktop gives another size, the preview follows it and is stretched; the video is unaffected. Positions stay in window units, for hit tests and for mapping to the scene.
 - **Pre / postconditions:** input is handled before the simulation step of the same frame.
 - **Error model:** unknown events go to the system's default handling. On macOS, mouse presses, releases, moves, drags and scrolls do not in the baseline (D-8); **[planned r3]** those outside the content view, with no interaction in progress, do.
 - **Timing:** polled once per frame.
@@ -401,13 +408,13 @@ Nothing is saved between runs. The only output file is the MP4 recording.
 - **Security:** local user only.
 #### IF-11 — Video recording
 - **Operations / messages:** raw RGBA frames written to `ffmpeg` at 60 frames per second of video.
-- **Data types:** window width x height x 4 bytes, bottom row first.
-- **Pre / postconditions:** the app ignores size changes while recording, so frames keep the size given to `ffmpeg`. Recording lasts `--seconds` x 60 frames (default 8 s), overrides `--frames`, runs without sound, and then ends the app.
-- **Error model:** if `ffmpeg` is missing or fails, the app still runs to the end and prints that it saved the file.
-- **Timing:** each frame waits for the pipe.
+- **Data types:** width x height x 4 bytes, bottom row first. Baseline: the window size. **[planned r4]** the size given with `--size`, else 1560x920; independent of the window.
+- **Pre / postconditions:** an existing file is overwritten. The frame size is fixed when recording starts; window size changes never affect the video. Recording lasts `--seconds` x 60 frames (default 8 s), overrides `--frames`, runs without sound, and then ends the app. Closing the window early keeps the frames written so far. **[planned r4]** with `--size` the video holds the scene without the on-screen controls; without it, the controls are included as before.
+- **Error model:** baseline: if `ffmpeg` is missing or fails, the app still runs to the end and prints that it saved the file. **[planned r4]** both cases are reported and end the app with code 1 (IF-14, SM-01). A failed recording may leave an incomplete file, which the message names.
+- **Timing:** each frame waits for the pipe, so recording may run slower than real time; the simulation advances 1/60 s per frame regardless.
 - **Concurrency:** main thread only.
-- **Versioning / compatibility:** tries NVENC, then x264.
-- **Security:** the output path reaches a shell unescaped (D-6). It must only ever come from the user's own command line.
+- **Versioning / compatibility:** baseline: tries NVENC, then x264 on the same pipe. **[planned r4]** a one-frame trial picks NVENC or x264 before recording starts.
+- **Security:** baseline: the output path reaches a shell unescaped (D-6). **[planned r4]** no shell; the path is one argument with a `file:` prefix, so it cannot be read as an option or another protocol.
 #### IF-12 — Audio output
 - **Operations / messages:** AudioQueue callback (macOS), waveOut callback (Windows), pipe to `pw-cat` (Linux).
 - **Data types:** 48 kHz stereo; 32-bit float, or 16-bit on Windows.
@@ -427,6 +434,15 @@ Nothing is saved between runs. The only output file is the MP4 recording.
 - **Concurrency:** main thread only.
 - **Versioning / compatibility:** built together with its callers.
 - **Security:** the import text is untrusted and goes only to IF-02.
+#### IF-14 — Recorder API
+- **Operations / messages:** **[planned r4]** `parseVideoSize(text, w, h) -> bool`; `VideoRecorder::start(path, w, h, error) -> bool`; `writeFrame(rgba) -> bool`; `finish(error) -> bool`.
+- **Data types:** width and height in pixels, even, 320–4096; frames of width x height x 4 bytes, RGBA, bottom row first; error as text for the user.
+- **Pre / postconditions:** `start` once, then `writeFrame` once per video frame, then `finish` once. `finish` waits for `ffmpeg` to complete the file. The destructor finishes an open recording.
+- **Error model:** `false` with a reason. After a failed `writeFrame`, later calls return `false` at once and `finish` reports the failure. `start` leaves no process behind when it fails. Never throws or aborts.
+- **Timing:** `start` may take a few seconds (encoder trial); `writeFrame` blocks until the pipe has taken the frame; `finish` until the file is closed. No time limit: if `ffmpeg` hangs, the app waits, and the user can stop it with Ctrl+C. Accepted for a tool the user starts and watches.
+- **Concurrency:** one thread. SIGPIPE must be ignored in the caller's process; the recorder restores its default in the child.
+- **Versioning / compatibility:** built together with its callers; needs `ffmpeg` on the PATH.
+- **Security:** the path comes from the user's own command line and never reaches a shell.
 
 ## 7. Dynamic architecture
 ### 7.1 State machines
@@ -435,7 +451,7 @@ Held in the locals `running` and `paused` of each front end.
 ```mermaid
 stateDiagram-v2
   [*] --> Starting
-  [*] --> OneShot: help, benchmark, no display, shader check [planned]
+  [*] --> OneShot: help, benchmark, no display without --record, shader check [planned]
   Starting --> Running: ready
   Starting --> Failed: start-up error
   OneShot --> Stopped: success
@@ -449,6 +465,9 @@ stateDiagram-v2
   Hidden --> Stopping: close
   Running --> Stopping: quit, close or frame limit
   Paused --> Stopping: quit, close or frame limit
+  Running --> Stopping: recording failed (Linux) [planned r4]
+  Paused --> Stopping: recording failed (Linux) [planned r4]
+  Stopping --> Failed: recording failed (Linux) [planned r4]
   Stopping --> Stopped
   Failed --> [*]
   Stopped --> [*]
@@ -456,7 +475,7 @@ stateDiagram-v2
 | State | Meaning | Entry action | Exit action | Active components |
 |---|---|---|---|---|
 | Starting | Window, GPU, shaders, buffers, audio, presets, seeding | Read options | none | Front end and all shared modules |
-| OneShot | Do one job without a window: Linux `--help`, `--benchmark` or no display; **[planned]** macOS `--check-shaders` | Run the job | Print the result | SWC-01 with SWC-11 and SWC-12, or SWC-03 with SWC-08 |
+| OneShot | Do one job without a window: Linux `--help`, `--benchmark` or no display (with `--record`, no display is a start-up error **[planned r4]**); **[planned]** macOS `--check-shaders` | Run the job | Print the result | SWC-01 with SWC-11 and SWC-12, or SWC-03 with SWC-08 |
 | Running | Simulate and draw every frame | none | none | All except SWC-12, SWC-13 |
 | Paused | Draw every frame; time stands still | none | none | Same as Running |
 | Hidden [planned r3] | macOS window minimised or app hidden: handle events, wait up to 0.1 s at a time for events, draw nothing, time stands still, sound continues | Cancel a held button, camera drag or aim | Reset the frame clock | SWC-03, SWC-09 |
@@ -469,10 +488,10 @@ stateDiagram-v2
 |---|---|---|---|---|---|---|---|---|---|
 | Starting | → Running / first frame | → Failed / exit 1 | ignored (no input yet) | ignored (no input yet) | ignored (no input yet) | ignored (handled in the first frame) | ignored (checked when the loop starts) | ignored | ignored |
 | OneShot | → Stopped / exit 0 | → Failed / exit 1 | ignored (no window) | ignored (no window) | ignored (no window) | ignored (no window) | ignored (no window) | ignored (no window) | ignored |
-| Running | ignored (cannot occur) | stays / macOS prints the first GPU error; error: not detected by the OpenGL front ends | → Paused / redraw HUD | → Running / add object | → Running / reload bodies and particles | → Stopping / leave loop | → Hidden / stop drawing [planned r3]; baseline quits (D-8) | ignored (already shown) | → Stopping / leave loop |
-| Paused | ignored (cannot occur) | stays / macOS prints the first GPU error; error: not detected by the OpenGL front ends | → Running / redraw HUD | → Running / add object | → Paused / reload bodies and particles | → Stopping / leave loop | → Hidden / stop drawing [planned r3]; baseline quits (D-8) | ignored (already shown) | → Stopping / leave loop |
+| Running | ignored (cannot occur) | stays / macOS prints the first GPU error; OpenGL errors are not detected; **[planned r4]** a failed `writeFrame` → Stopping / leave loop, remember the failure | → Paused / redraw HUD | → Running / add object | → Running / reload bodies and particles | → Stopping / leave loop | → Hidden / stop drawing [planned r3]; baseline quits (D-8) | ignored (already shown) | → Stopping / leave loop |
+| Paused | ignored (cannot occur) | stays / macOS prints the first GPU error; OpenGL errors are not detected; **[planned r4]** a failed `writeFrame` → Stopping / leave loop, remember the failure | → Running / redraw HUD | → Running / add object | → Paused / reload bodies and particles | → Stopping / leave loop | → Hidden / stop drawing [planned r3]; baseline quits (D-8) | ignored (already shown) | → Stopping / leave loop |
 | Hidden [planned r3] | ignored (cannot occur) | ignored (no GPU work) | → Hidden / a pause key still toggles the state to return to | ignored (no window; an aim in progress was cancelled on entry) | ignored (no window to click) | → Stopping / leave loop | ignored (already hidden) | → Running or Paused, as before | ignored (Linux only) |
-| Stopping | → Stopped / exit 0 | **[planned r3]** ignored: dead audio is joined; baseline can abort on Linux (D-9) | ignored (loop ended) | ignored (loop ended) | ignored (loop ended) | ignored | ignored | ignored | ignored |
+| Stopping | → Stopped / exit 0 | **[planned r3]** dead audio is ignored: it is joined; baseline can abort on Linux (D-9). **[planned r4]** recording failed or `finish` returned `false` → Failed / exit 1, after audio, window and NVML are released as usual | ignored (loop ended) | ignored (loop ended) | ignored (loop ended) | ignored | ignored | ignored | ignored |
 | Failed | ignored (process ending) | ignored | ignored | ignored | ignored | ignored | ignored | ignored | ignored |
 | Stopped | ignored (process ended) | ignored | ignored | ignored | ignored | ignored | ignored | ignored | ignored |
 
@@ -536,8 +555,8 @@ Shader check **[planned]**: `--check-shaders` (IF-09) → create device → comp
 - **Audio:** a system callback on macOS and Windows, a worker thread on Linux. Only voices, delay lines and flags are shared.
 - **GPU:** runs behind the CPU. OpenGL drivers order buffer updates. Metal does not, so the macOS loop waits for the previous frame before it handles input or writes shared data (`metal-frame-sync.md`). This adds no memory but ends the overlap between CPU and GPU work.
 ### 7.4 Error handling and degradation
-- Missing GPU, shader or pipeline: message and exit code 1. Two exceptions: Linux without a display runs the benchmark, and Windows exits with 1 but no message if OpenGL functions cannot be loaded (`main_win32.cpp:355`).
-- Missing audio, NVML or `ffmpeg`: the feature is absent and the app runs on. On Linux, missing audio can still abort the app on exit (D-9).
+- Missing GPU, shader or pipeline: message and exit code 1. Two exceptions: Linux without a display runs the benchmark (unless `--record` is given **[planned r4]**), and Windows exits with 1 but no message if OpenGL functions cannot be loaded (`main_win32.cpp:355`).
+- Missing audio, NVML or `ffmpeg`: the feature is absent and the app runs on. On Linux, missing audio can still abort the app on exit (D-9). **[planned r4]** With `--record`, a missing or failing `ffmpeg` is an error: message and exit code 1.
 - Failed import: the app starts with the built-in presets; **[planned r3]** every front end shows the reason.
 - Run-time GPU errors: macOS prints the first one and carries on; the OpenGL front ends do not detect them (RSK-05).
 
@@ -552,7 +571,7 @@ Targets for macOS are proposals. **No macOS value has ever been measured.**
 | KPI-03 | Retina cost | Frame time at 2x divided by frame time with `--no-retina` | ≤ 1.5 (unmeasured) | ≤ 2.0 | ratio | Same Mac, same scene, two runs | system | SWC-03, SWC-08 | QT-02 |
 | KPI-04 | macOS GPU memory | Metal's allocated size at 2x, default window | ≤ 300 (estimate 293) | ≤ 350 | MiB | HUD memory line (`currentAllocatedSize`); confirm on a Mac that it includes drawables (66 MiB of the estimate) | system | SWC-03 | QT-03 |
 | KPI-05 | Metal pipelines built | Pipelines built by `--check-shaders` over pipelines used | 100 (17 of 17) | 100 | % | macOS CI job | integration | SWC-03, SWC-08 | QT-05 |
-| KPI-06 | CPU checks | Passing checks in `make test` | 100 (40 of 40 at baseline) | 100 | % | `make test` | unit | SWC-04, SWC-05, SWC-10, SWC-14 | QT-04 |
+| KPI-06 | CPU checks | Passing checks in `make test` | 100 (40 of 40 at baseline) | 100 | % | `make test` | unit | SWC-04, SWC-05, SWC-10, SWC-14, SWC-15 | QT-04 |
 | KPI-07 | Mirrored struct checks | Structs in IF-05 with a size assertion on both sides, out of 7 | 100 (7 of 7 once `SphereVert` has a compile-time check in C++, revision 3; 6 of 7 in `1a1c7f0`) | 100 | % | Compilation and `--check-shaders` | unit | SWC-03, SWC-08 | QT-05 |
 ### 8.2 Resource budgets
 macOS, 1560 x 920 points at 2x. Memory is calculated from the buffer and texture sizes and assumes 3 drawables.
@@ -569,7 +588,7 @@ macOS, 1560 x 920 points at 2x. Memory is calculated from the buffer and texture
 
 ## 9. Cross-cutting concerns
 ### 9.1 Security
-One process with the user's rights, no network. The only untrusted content is `--import` (D-5). On Linux the app may restart itself once with the NVIDIA driver selected (`main.cpp:289-294`). External programs: `pw-cat` with a fixed command and `ffmpeg` with the user's path (D-6). No link or file type opens the app; adding one would make the command line untrusted and requires fixing D-5 and D-6 first. Release: actions are pinned by tag, not commit, and one job can write releases; downloads have no published checksums and the macOS app is not notarized.
+One process with the user's rights, no network. The only untrusted content is `--import` (D-5). On Linux the app may restart itself once with the NVIDIA driver selected (`main.cpp:289-294`). External programs: `pw-cat` with a fixed command and `ffmpeg` with the user's path (through a shell in the baseline, D-6; as a plain argument **[planned r4]**). No link or file type opens the app; adding one would make the command line untrusted and requires fixing D-5 and D-6 first. Release: actions are pinned by tag, not commit, and one job can write releases; downloads have no published checksums and the macOS app is not notarized.
 ### 9.2 Safety (freedom from interference, if mixed criticality)
 Not applicable: no safety function.
 ### 9.3 Logging, observability, diagnostics
@@ -589,10 +608,11 @@ Shared modules return `bool` or do nothing; they never exit. Only front ends exi
 | ASR-04 | SWC-01, SWC-02, SWC-03, SWC-04, SWC-06 | IF-01, IF-03, IF-10 | KPI-06 |
 | ASR-05 | SWC-09, SWC-10 | IF-06, IF-12 | none: heard, not measured |
 | ASR-06 | SWC-05, SWC-14 | IF-02, IF-09, IF-13 | KPI-06 |
-| ASR-07 | SWC-01, SWC-11, SWC-12 | IF-07, IF-08, IF-09, IF-11 | none: optional tools |
+| ASR-07 | SWC-01, SWC-11, SWC-12, SWC-15 | IF-07, IF-08, IF-09, IF-11, IF-14 | none: optional tools |
 | ASR-08 | SWC-03, SWC-08 | IF-03, IF-05, IF-09, IF-10 | KPI-02, KPI-03, KPI-04, KPI-07 |
 | ASR-09 | SWC-03, SWC-08 | IF-05, IF-09 | KPI-05, KPI-07 |
 | ASR-10 | SWC-03 | IF-05 | none: verified by review (§11) |
+| ASR-11 | SWC-15, SWC-01, SWC-07 | IF-14, IF-11, IF-09, IF-04 | KPI-06; no speed target, because recording need not run in real time |
 
 SWC-13 exists for QT-04.
 ### 10.2 System elements → components
@@ -607,6 +627,7 @@ See §5.6.
 | SWC-04 | `docs/design/galaxy-merger.md`, `docs/design/supernova-blast.md` | reviewed |
 | SWC-07, SWC-08 | `docs/design/kerr-ray-tracer.md`, `docs/design/poisson-solver.md` | reviewed |
 | SWC-04, SWC-14, SWC-02 | `docs/design/shared-front-end-logic.md` | implemented (rev 3) |
+| SWC-15, SWC-01 | `docs/design/video-recording.md` | implemented (rev 4) |
 | SWC-05 | `docs/design/universe-import-limits.md` | implemented (rev 3) |
 | SWC-10 | `docs/design/pipewire-shutdown.md` | implemented (rev 3) |
 | SWC-03 | `docs/design/mac-window-events.md` | implemented (rev 3) |
@@ -624,9 +645,10 @@ See §5.6.
 | IF-05 CPU write rule | Code review: no CPU write to a shared resource before the wait; then repeated re-seeding on a Mac | Review, manual |
 | IF-06, IF-12 | Listen; start with no audio device; **[planned r3]** shutdown test with a missing or dying `pw-cat` | Manual; Linux |
 | IF-13 | `make test` [planned r3] | Any machine |
+| IF-14 | `make test` [planned r4]: size parsing, a short real recording read back with `ffprobe`, a hostile file name, a missing or dying `ffmpeg`. Without `ffmpeg` installed, the real-recording check is skipped and says so; the rest runs. By hand: exit code of the app when recording fails; KPI-01 again after the shader change | Linux with `ffmpeg` |
 | Hidden state | Minimise, hide and restore on a Mac [planned r3] | Manual |
 | IF-07, IF-08 | `--benchmark`; start on the Intel GPU | Linux |
-| IF-11 | Record a clip and play it | Linux |
+| IF-11 | Record a clip and play it; **[planned r4]** at 3840x2160 check size, frame count and that no controls show | Linux |
 | SM-01 | `--frames` ends with code 0; pause, resume, detonate while paused, quit | Linux; manual on macOS |
 | KPIs | As in §8.1. The shader check cannot find wrong images or a pipeline used in a mismatched pass, so a manual run on a Mac is still needed | see §8.1 |
 
@@ -642,7 +664,7 @@ See §5.6.
 | RSK-08 | D-8: the macOS close button does not work, or minimising quits | medium | medium | Confirm on a Mac, then pass mouse events the app does not use to the system | SWC-03 |
 | RSK-09 | D-9: crash on exit on Linux without working audio | medium | medium | Always join the audio thread; stop on flush errors | SWC-10 |
 | RSK-10 | The Windows audio callback calls `waveOutWrite`, which may deadlock on some systems (not verified) | low | medium | Check the documentation when SWC-09 is next changed | SWC-09 |
-| RSK-07 | D-6: a quote in the recording path breaks or alters the command | low | low | Start `ffmpeg` without a shell | SWC-01 |
+| RSK-07 | D-6: a quote in the recording path breaks or alters the command | low | low | Start `ffmpeg` without a shell (r4) | SWC-01 |
 
 | OQ-ID | Open question | Blocks? | Needed by |
 |---|---|---|---|
@@ -666,6 +688,12 @@ Revision 3, any order (independent of each other):
 | SWC-05 | IF-02 limits | `universe-import-limits.md` |
 | SWC-04, SWC-14, SWC-01, SWC-02, SWC-03 | IF-01, IF-13, extraction rule | `shared-front-end-logic.md` |
 | SWC-03 | IF-10, SM-01 Hidden state | `mac-window-events.md` |
+
+Revision 4:
+
+| SWC-ID | Must honour | Design |
+|---|---|---|
+| SWC-15, SWC-01, SWC-07 | IF-14, IF-11, IF-10, IF-09, SM-01 failure path | `video-recording.md`: video frames come from an offscreen target, never from the window; scene size separate from window size; pixel-sized effects keep their proportions; IF-04 gains one uniform with a default, so Windows is unchanged |
 
 ## 14. Standards conformance map
 | Standard item | Satisfied by § |
@@ -731,6 +759,27 @@ Verdict: approved
 Board: modularity, interfaces and code conformance
 Summary: SR3-1 to SR3-6 resolved. Three wording advisories applied.
 
+### Review — rev 4 — 2026-12-26
+Verdict: changes-requested
+Board: one independent reviewer in three seats (lead architect; modularity and interfaces; dynamic behaviour)
+Checker: OK
+Summary: placement, layer rules, the shader uniform and all baseline claims are sound. The lifecycle did not carry the new failure contract.
+
+| ID | Lens | Severity | Finding | Evidence | Required change |
+|----|------|----------|---------|----------|-----------------|
+| SR4-1 | E | Blocking | SM-01 keeps running and exits 0 when recording fails, against IF-09, IF-11 and §7.4 | §7.1 | Add the failure transitions and clean-up |
+| SR4-2 | D | Advisory | Preview and mouse mapping undefined when scene and window differ | IF-10, IF-11 | Define both; offscreen target |
+| SR4-3 | D | Advisory | `--record` without a display can return 0 with no video | IF-09 | Return 1 |
+| SR4-4 | D | Advisory | Overwriting, leftovers and a hanging `ffmpeg` unstated | IF-11, IF-14 | State them |
+| SR4-5 | A | Advisory | No requirement for the 4K request | §3.1 | Add one |
+| SR4-6 | F | Advisory | KPI-06 and verification incomplete | §8.1, §11 | Complete |
+| SR4-7 | H | Advisory | Stale summary, layer, security and handoff text | several | Update |
+
+### Review — rev 4, second pass — 2026-12-26
+Verdict: approved
+Board: the same reviewer
+Summary: SR4-1 to SR4-7 resolved. Two new advisories applied: SR4-8 (no display with `--record` is a start-up error in SM-01 and §7.4 too) and SR4-9 (window proportions are requested, not guaranteed; the preview follows the real window).
+
 ## Response to review
 | Finding ID | Decision (accepted / partial / rejected) | Change made or evidence for rejection |
 |---|---|---|
@@ -744,6 +793,8 @@ Summary: SR3-1 to SR3-6 resolved. Three wording advisories applied.
 | SR1-8 | accepted | ASR-10, seat totals, exemption and OQ-04 added |
 | SR1-9 | accepted | RSK-10 added; Windows noted as unmeasured in §10.1 |
 | SR3-1 to SR3-6 | accepted | Text, lists, ownership and the Hidden state corrected; the compile-time check is part of revision 3 |
+| SR4-1 | accepted | SM-01 diagram and matrix: writer failure stops the loop; a failed recording ends in Failed after normal clean-up |
+| SR4-2 to SR4-7 | accepted | IF-09, IF-10, IF-11, IF-14, ASR-11, KPI-06, §1.4, §5.1, §9.1, §11 and §13 updated |
 
 ## Revision history
 - 2026-12-25 rev 1: created (as-built); corrected after panel round 2 before review
@@ -753,3 +804,6 @@ Summary: SR3-1 to SR3-6 resolved. Three wording advisories applied.
 - 2026-12-25 rev 3: reviewed — approved; the import limit was then set to 63 bodies, not 64, in detail-design review
 - 2026-12-25 rev 3: reviewed — changes requested (stale text about the frame wait, SR3-1); all six findings accepted and corrected
 - 2026-12-25 rev 3: change mode, bug fixes requested by the user: SWC-14 and IF-13 added; IF-01, IF-02, IF-09 and IF-10 extended; Hidden state added to SM-01. The §4 decision is unchanged; the extraction rule is applied for the first time
+- 2026-12-26 rev 4: change mode, 4K recording requested by the user: SWC-15 and IF-14 added; IF-09 and IF-11 extended; IF-04 gains a defaulted uniform. The §4 decision is unchanged
+- 2026-12-26 rev 4: reviewed — changes requested (SR4-1 failure path missing from SM-01); all seven findings accepted and corrected
+- 2026-12-26 rev 4: reviewed — approved

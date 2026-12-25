@@ -977,6 +977,7 @@ layout(std430, binding = 1) readonly buffer VelBuffer {
 uniform mat4 uViewProj;
 uniform vec3 uCamEye;
 uniform float uPointScale;
+uniform float uDisplayScale = 1.0; // Above 1 when recording larger than the default window
 uniform float uDensityGain; // auto-scales additive HDR energy so 1,048,576 particles never blow out white!
 
 out vec3 vColor;
@@ -993,7 +994,7 @@ void main() {
   bool isJet = abs(p.w) > 1.5;
   float dist = max(32.0, clip.w);
   float sizeBoost = isJet ? 1.45 : (1.0 + clamp(temp - 1.0, 0.0, 2.5) * 0.25);
-  gl_PointSize = clamp((uPointScale * sizeBoost) / dist, 1.15, 5.4);
+  gl_PointSize = clamp((uPointScale * sizeBoost) / dist, 1.15, 5.4) * uDisplayScale;
 
   // Relativistic Doppler beaming + Multi-Million-Kelvin Shockwave Blackbody Spectrum!
   vec3 viewDir = normalize(p.xyz - uCamEye);

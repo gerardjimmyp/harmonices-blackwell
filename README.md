@@ -34,12 +34,17 @@ On Retina displays, particles, bodies and trails render at full resolution; the 
 # Quick local build & launch:
 make && ./bin/blackwell-cosmos
 
+# Record a 4K, 60 fps video without the on-screen controls (needs ffmpeg; no sound):
+./bin/blackwell-cosmos --preset 2 --record merger.mp4 --seconds 20 --size 3840x2160
+
 # Bare-metal NVIDIA CUDA 13.0 PTX silicon benchmark:
 ./bin/blackwell-cosmos --benchmark
 
 # Build redistributable portable Linux bundle (dist/BlackwellCosmos-v2.0.0-Linux-x86_64.tar.gz):
 bash scripts/package-linux.sh
 ```
+
+Options, file sizes, sound and troubleshooting for recording: [docs/recording-video.md](docs/recording-video.md). `make test` runs the physics, import, audio and recording checks.
 
 ### 3. Windows 10 / 11 (`x64` — Native Win32 + OpenGL 4.6 `.exe`)
 ```powershell
