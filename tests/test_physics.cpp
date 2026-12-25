@@ -1,4 +1,5 @@
-// CPU checks for the shared body physics. Build and run with: make test
+// CPU checks for the shared physics, chimes and options. Build and run with: make test
+#include "app_options.hpp"
 #include "harmonices_import.hpp"
 #include <cstdio>
 
@@ -86,5 +87,89 @@ int main() {
   int merges = 0;
   while (mergeOneBlackHolePair(four, false, pos)) ++merges;
   check(merges == 2 && four.size() == 2, "simultaneous merges", merges);
+
+  // One body on a circular orbit: one chime per spoke, so four per turn, with sensible pitch and loudness.
+  for (double fps : {30.0, 60.0, 144.0}) {
+    std::vector<MassiveBody> pair(2);
+    pair[0].pulseGlow = 2.0f;
+    int chimes = 0, bad = 0, turns = 5;
+    double period = 40.0, w = 6.283185307 / period, dt = 6.0 / fps;
+    for (double t = 0; t < turns * period; t += dt) {
+      double a = 0.4 + w * t;
+      pair[1].px = 150 * std::cos(a); pair[1].py = 150 * std::sin(a);
+      pair[1].vx = -150 * w * std::sin(a); pair[1].vy = 150 * w * std::cos(a);
+      updateOrbitChimes(pair, t, static_cast<float>(1.0 / fps), [&](float hz, float pan, float velocity) {
+        ++chimes;
+        if (hz < 65 || hz > 1760 || std::abs(pan) > 0.75f || velocity < 0.2f || velocity > 1.0f) ++bad;
+      });
+    }
+    check(chimes == 4 * turns && bad == 0, "chimes in five turns", chimes);
+    check(pair[0].pulseGlow == 0.0f, "glow of the central body fades", pair[0].pulseGlow);
+  }
+
+  auto parse = [](std::vector<std::string> args) {
+    std::vector<char*> argv{const_cast<char*>("app")};
+    for (auto& a : args) argv.push_back(a.data());
+    CommonOptions o;
+    for (int i = 1; i < static_cast<int>(argv.size()); ++i) parseCommonOption(static_cast<int>(argv.size()), argv.data(), i, o);
+    return o;
+  };
+  CommonOptions o = parse({"--preset", "3", "--unknown", "--particles", "200000", "-i", "file.json"});
+  check(o.presetOneBased == 3 && o.particles == 200000 && o.importArg == "file.json", "options are read", o.particles);
+  check(parse({"--particles", "-5"}).particles == 16384, "negative particle count", parse({"--particles", "-5"}).particles);
+  check(parse({"--particles", "99999999999999999999"}).particles == 1048576, "huge particle count", 0);
+  check(parse({"--particles"}).particles == 1048576 && parse({}).presetOneBased == 1, "missing value keeps defaults", 0);
+
+  // Universe import: a valid body, then the same body with one field replaced by hostile values.
+  auto body = [](int field, const std::string& value, const std::string& name = "A") {
+    std::vector<std::string> f{"\"" + name + "\"", "2", "50", "6", "100", "20", "1", "2", "3", "4", "5", "6"};
+    if (field >= 0) f[field] = value;
+    std::string s;
+    for (auto& x : f) s += (s.empty() ? "[" : ",") + x;
+    return s + "]";
+  };
+  auto universe = [](const std::string& b) { return "{\"v\":1,\"b\":[" + b + "]}"; };
+  auto load = [](const std::string& arg, size_t want) { // want = 0 means rejected with a reason
+    BlackwellPreset p;
+    std::string why;
+    bool ok = importHarmonicesUniverse(arg, p, &why);
+    return want ? (ok && p.bodies.size() == want) : (!ok && !why.empty());
+  };
+  auto base64 = [](const std::string& in) {
+    const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out;
+    unsigned acc = 0; int bits = 0;
+    for (unsigned char c : in) { acc = (acc << 8) | c; bits += 8; while (bits >= 6) { bits -= 6; out += t[(acc >> bits) & 63]; } }
+    if (bits) out += t[(acc << (6 - bits)) & 63];
+    return out;
+  };
+  const std::string two = universe(body(-1, "") + ", " + body(1, "\"giant\"", "B & [C], D"));
+  check(load(two, 2), "import JSON, names with & , [ ]", 2);
+  check(load("https://harmonices.app/?u=" + base64(two) + "&x=1", 2) && load(base64(two), 2), "import link and token", 2);
+  { std::ofstream("bin/test-universe.json") << two; }
+  check(load("bin/test-universe.json", 2), "import file", 2);
+  std::remove("bin/test-universe.json");
+  BlackwellPreset one;
+  const bool oneOk = importHarmonicesUniverse(universe(body(10, "null")), one);
+  check(oneOk && one.bodies[0].name == "A" && one.bodies[0].mass == 50 &&
+        one.bodies[0].kind == 2 && one.bodies[0].colorIndex == 3 && one.bodies[0].voiceOffset == 4, "import field values", oneOk);
+
+  std::string many;
+  for (int i = 0; i < 63; ++i) many += body(-1, "") + ",";
+  check(load(universe(many), 63) && load(universe(many + body(-1, "")), 0), "63 bodies load, 64 are refused", 63);
+  check(load(two + std::string(1000001 - two.size(), ' '), 0) && load(two + std::string(1000000 - two.size(), ' '), 2), "1 MB limit", 1000000);
+  int wrong = 0;
+  for (int f = 1; f <= 11; ++f)
+    for (const char* v : {"1e400", "-1e400", "nan", "inf"}) wrong += !load(universe(body(f, v)), 0);
+  check(wrong == 0, "infinite and NaN fields are refused: missed", wrong);
+  wrong = 0;
+  for (int f = 1; f <= 11; ++f)
+    for (const char* v : {"1e300", "-1e308"}) wrong += !load(universe(body(f, v)), (f >= 4 && f <= 7) || f >= 10 ? 0 : 1);
+  check(wrong == 0, "huge fields are clamped or refused: wrong", wrong);
+  wrong = 0;
+  for (size_t n = 0; n < two.size() - 2; ++n) wrong += !load(two.substr(0, n), 0);
+  check(wrong == 0, "truncated input is refused: missed", wrong);
+  check(load(universe("5," + body(-1, "")), 0) && load("no-such-file.json", 0) && load("", 0), "malformed input is refused", 0);
+  check(load(universe(body(4, "null") + "," + body(-1, "")), 1), "body without a required number is skipped", 1);
   return failures ? 1 : 0;
 }

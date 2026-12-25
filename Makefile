@@ -21,10 +21,12 @@ million: $(TARGET)
 benchmark: $(TARGET)
 	./$(TARGET) --benchmark
 
-test: tests/test_physics.cpp include/harmonices_import.hpp
+test: tests/*.cpp include/*.hpp
 	@mkdir -p bin
 	$(CXX) $(CXXFLAGS) tests/test_physics.cpp -o bin/test-physics
+	$(CXX) $(CXXFLAGS) tests/test_audio_shutdown.cpp -o bin/test-audio
 	./bin/test-physics
+	./bin/test-audio
 
 clean:
 	rm -rf bin

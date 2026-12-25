@@ -5,6 +5,7 @@
 //  3) True General Relativistic Kerr Spinning Black Hole Null-Geodesic Ray-Tracer + Polar Jets
 //  4) Interactive 3D Rogue Black Hole / Magnetar Pulsar Slingshot & Supernova Blast Sandbox
 
+#include "app_options.hpp"
 #include "blackwell_abi.hpp"
 #include "bitmap_hud.hpp"
 #include "cuda_ptx_benchmark.hpp"
@@ -245,29 +246,22 @@ int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
 
   bool benchmarkOnly = false;
-  std::string importArg;
+  CommonOptions options;
   std::string recordMp4Path;
   int recordSeconds = 8;
   int maxFrames = 0;
-  int cliPresetOneBased = 1;
-  uint32_t activeParticles = 1048576; // Default directly to 1,048,576 self-gravitating gas particles!
 
   for (int i = 1; i < argc; ++i) {
+    if (parseCommonOption(argc, argv, i, options)) continue;
     std::string a = argv[i];
     if (a == "--benchmark" || a == "-b") {
       benchmarkOnly = true;
-    } else if ((a == "--import" || a == "-i") && i + 1 < argc) {
-      importArg = argv[++i];
-    } else if (a == "--particles" && i + 1 < argc) {
-      activeParticles = std::clamp<uint32_t>(std::atoi(argv[++i]), 16384, kMaxGpuParticles);
     } else if (a == "--record" && i + 1 < argc) {
       recordMp4Path = argv[++i];
     } else if (a == "--seconds" && i + 1 < argc) {
       recordSeconds = std::max(1, std::atoi(argv[++i]));
     } else if (a == "--frames" && i + 1 < argc) {
       maxFrames = std::max(1, std::atoi(argv[++i]));
-    } else if (a == "--preset" && i + 1 < argc) {
-      cliPresetOneBased = std::max(1, std::atoi(argv[++i]));
     } else if (a == "--help" || a == "-h") {
       std::printf(
           "BLACKWELL COSMOS v2.0 — Native RTX 5070 Relativistic Self-Gravitating Gas & Kerr Black Hole Studio\n"
@@ -280,6 +274,8 @@ int main(int argc, char** argv) {
       return 0;
     }
   }
+
+  uint32_t activeParticles = options.particles;
 
   if (benchmarkOnly) {
     return runBlackwellCudaBenchmark();
@@ -557,17 +553,18 @@ int main(int argc, char** argv) {
 
   // Load 7 Presets (+ optional --import HARMONICES universe!)
   std::vector<BlackwellPreset> presets = buildBlackwellPresets();
-  if (!importArg.empty()) {
+  if (!options.importArg.empty()) {
     BlackwellPreset imported;
-    if (importHarmonicesUniverse(importArg, imported)) {
+    std::string error;
+    if (importHarmonicesUniverse(options.importArg, imported, &error)) {
       presets.insert(presets.begin(), imported);
       std::printf("Imported HARMONICES universe (%zu bodies)!\n", presets[0].bodies.size());
     } else {
-      std::fprintf(stderr, "Warning: Could not parse --import argument; starting default preset.\n");
+      std::fprintf(stderr, "Warning: --import failed: %s. Starting with the built-in worlds.\n", error.c_str());
     }
   }
 
-  int presetIdx = std::clamp(cliPresetOneBased - 1, 0, std::max(0, static_cast<int>(presets.size()) - 1));
+  int presetIdx = std::clamp(options.presetOneBased - 1, 0, std::max(0, static_cast<int>(presets.size()) - 1));
   std::vector<MassiveBody> bodies;
   std::vector<SupernovaRing> blastRings;
 
@@ -1120,33 +1117,8 @@ int main(int argc, char** argv) {
       }
 
       // Meridian spoke crossings -> PipeWire polyphonic Keplerian chimes!
-      if (!bodies.empty()) {
-        double hx = bodies[0].px, hy = bodies[0].py, hz = bodies[0].pz;
-        for (size_t i = 1; i < bodies.size(); ++i) {
-          auto& b = bodies[i];
-          double rx = b.px - hx, ry = b.py - hy, rz = b.pz - hz;
-          double r = std::sqrt(rx * rx + ry * ry + rz * rz);
-          double ang = std::atan2(ry, rx);
-          if (b.prevAngle < 10.0 && simTime - b.lastPluckTime > 0.18) {
-            static const double spokes[4] = {-1.5707963, 0.0, 1.5707963, 3.1415926};
-            for (double sp : spokes) {
-              double d0 = std::atan2(std::sin(b.prevAngle - sp), std::cos(b.prevAngle - sp));
-              double d1 = std::atan2(std::sin(ang - sp), std::cos(ang - sp));
-              if (((d0 < 0 && d1 >= 0) || (d0 > 0 && d1 <= 0)) && std::abs(d1 - d0) < 1.2) {
-                float hzNote = mapOrbitToKeplerHz(r, b.voiceOffset);
-                float pan = std::clamp(static_cast<float>(rx / 280.0), -0.75f, 0.75f);
-                float vel = std::clamp(static_cast<float>(std::sqrt(b.vx*b.vx + b.vy*b.vy) / 18.0), 0.2f, 1.0f);
-                synth.triggerPluck(hzNote, pan, vel);
-                b.lastPluckTime = simTime;
-                b.pulseGlow = 1.4f;
-                break;
-              }
-            }
-          }
-          b.prevAngle = ang;
-          b.pulseGlow = std::max(0.0f, b.pulseGlow - rawDt * 1.8f);
-        }
-      }
+      updateOrbitChimes(bodies, simTime, rawDt,
+                        [&](float hz, float pan, float velocity) { synth.triggerPluck(hz, pan, velocity); });
 
       for (auto& b : bodies) {
         b.trail.push_back({(float)b.px, (float)b.py, (float)b.pz});

@@ -7,13 +7,13 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include "app_options.hpp"
 #include "bitmap_hud.hpp"
 #include "harmonices_import.hpp"
 #include "metal_blackwell_shaders.hpp"
 #include "portable_synth.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -139,6 +139,8 @@ Vec3f unprojectScreenToPlaneZ(int mx, int my, int winW, int winH,
           planeZ};
 }
 
+constexpr size_t kSphereVertBytes = 24; // SphereVert in the shaders
+
 void buildSphereMesh(std::vector<float>& verts, std::vector<uint32_t>& indices, int stacks, int slices) {
   constexpr float kPi = 3.14159265359f;
   for (int i = 0; i <= stacks; ++i) {
@@ -148,7 +150,9 @@ void buildSphereMesh(std::vector<float>& verts, std::vector<uint32_t>& indices, 
       float x = std::sin(phi) * std::cos(theta);
       float y = std::sin(phi) * std::sin(theta);
       float z = std::cos(phi);
-      verts.insert(verts.end(), {x, y, z, x, y, z});
+      const float vert[] = {x, y, z, x, y, z}; // Position, normal
+      static_assert(sizeof(vert) == kSphereVertBytes);
+      verts.insert(verts.end(), std::begin(vert), std::end(vert));
     }
   }
   for (int i = 0; i < stacks; ++i) {
@@ -196,7 +200,7 @@ struct CameraUniformsMtl {
 };
 
 // Sizes of the structs shared with the Metal shaders, which assert the same values
-constexpr size_t kGpuBodyBytes = 64, kRibbonBytes = 48, kSphereVertBytes = 24;
+constexpr size_t kGpuBodyBytes = 64, kRibbonBytes = 48;
 constexpr size_t kGpuBodyFloats = kGpuBodyBytes / sizeof(float), kRibbonFloats = kRibbonBytes / sizeof(float);
 static_assert(sizeof(SimParamsMtl) == 96);
 static_assert(sizeof(LevelParamsMtl) == 32);
@@ -227,22 +231,17 @@ static_assert(kGpuBodyFloats == 16 && kRibbonFloats == 12);
 
 int main(int argc, char** argv) {
   @autoreleasepool {
-    std::string importArg;
-    uint32_t activeParticles = 1048576;
-    int cliPresetOneBased = 1;
+    CommonOptions options;
     bool checkShadersOnly = false; // Build every GPU pipeline, then exit without opening a window
     bool useRetina = true;
 
     for (int i = 1; i < argc; ++i) {
+      if (parseCommonOption(argc, argv, i, options)) continue;
       std::string a = argv[i];
-      if ((a == "--import" || a == "-i") && i + 1 < argc) importArg = argv[++i];
-      else if (a == "--particles" && i + 1 < argc)
-        activeParticles = std::clamp<uint32_t>(std::atoi(argv[++i]), 16384, kMaxGpuParticles);
-      else if (a == "--preset" && i + 1 < argc)
-        cliPresetOneBased = std::max(1, std::atoi(argv[++i]));
-      else if (a == "--check-shaders") checkShadersOnly = true;
+      if (a == "--check-shaders") checkShadersOnly = true;
       else if (a == "--no-retina") useRetina = false;
     }
+    uint32_t activeParticles = options.particles;
 
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) {
@@ -346,6 +345,7 @@ int main(int argc, char** argv) {
 
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    [NSApp finishLaunching]; // This app runs its own event loop instead of [NSApp run]
 
     int winW = 1560, winH = 920;
     NSRect rect = NSMakeRect(60, 60, winW, winH);
@@ -357,6 +357,7 @@ int main(int argc, char** argv) {
                                                        defer:NO];
     [window setTitle:@"BLACKWELL COSMOS v2.0 — Native Apple Silicon Metal 3 Astrophysics Studio"];
     [window setAcceptsMouseMovedEvents:YES];
+    [window setReleasedWhenClosed:NO];
 
     CosmosMetalView* view = [[CosmosMetalView alloc] initWithFrame:rect];
     view.metalLayer.device = device;
@@ -403,7 +404,6 @@ int main(int argc, char** argv) {
     std::vector<float> sphereVerts;
     std::vector<uint32_t> sphereIdx;
     buildSphereMesh(sphereVerts, sphereIdx, 24, 36);
-    assert(sphereVerts.size() * sizeof(float) == 25 * 37 * kSphereVertBytes);
     id<MTLBuffer> bufSphereV = [device newBufferWithBytes:sphereVerts.data() length:sphereVerts.size() * 4 options:MTLResourceStorageModeShared];
     id<MTLBuffer> bufSphereI = [device newBufferWithBytes:sphereIdx.data() length:sphereIdx.size() * 4 options:MTLResourceStorageModeShared];
 
@@ -444,11 +444,13 @@ int main(int argc, char** argv) {
     synth.start();
 
     std::vector<BlackwellPreset> presets = buildBlackwellPresets();
-    if (!importArg.empty()) {
+    if (!options.importArg.empty()) {
       BlackwellPreset imp;
-      if (importHarmonicesUniverse(importArg, imp)) presets.insert(presets.begin(), imp);
+      std::string error;
+      if (importHarmonicesUniverse(options.importArg, imp, &error)) presets.insert(presets.begin(), imp);
+      else std::fprintf(stderr, "Warning: --import failed: %s. Starting with the built-in worlds.\n", error.c_str());
     }
-    int presetIdx = std::clamp(cliPresetOneBased - 1, 0, static_cast<int>(presets.size()) - 1);
+    int presetIdx = std::clamp(options.presetOneBased - 1, 0, static_cast<int>(presets.size()) - 1);
     std::vector<MassiveBody> bodies;
     std::vector<SupernovaRing> blastRings;
 
@@ -650,17 +652,42 @@ int main(int argc, char** argv) {
       lastCmd = nil;
     };
 
-    while (running && [window isVisible]) {
+    // Kept apart from `running`, which C++ lambdas hold by reference: a block would move the variable.
+    __block bool windowClosed = false;
+    id closeObserver = [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification
+                                                                         object:window
+                                                                          queue:nil
+                                                                     usingBlock:^(NSNotification*) { windowClosed = true; }];
+    auto isHidden = [&] { return [window isMiniaturized] || [NSApp isHidden]; };
+
+    while (running && !windowClosed) {
       @autoreleasepool {
         finishLastFrame(); // Before input: buttons can re-seed the particles
         NSEvent* ev = nil;
         while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                        untilDate:[NSDate distantPast]
+                                        untilDate:(isHidden() ? [NSDate dateWithTimeIntervalSinceNow:0.1] : [NSDate distantPast])
                                            inMode:NSDefaultRunLoopMode
                                           dequeue:YES])) {
           NSPoint loc = [view convertPoint:[ev locationInWindow] fromView:nil];
           int mx = static_cast<int>(loc.x);
           int my = static_cast<int>(view.bounds.size.height - loc.y); // Top-left pixel origin!
+
+          // Mouse events outside the scene (title bar, window edges) belong to the system,
+          // unless they continue a press, camera drag or aim that began in the scene.
+          const bool isPress = ev.type == NSEventTypeLeftMouseDown || ev.type == NSEventTypeRightMouseDown;
+          const bool isMouse = isPress || ev.type == NSEventTypeLeftMouseUp || ev.type == NSEventTypeRightMouseUp ||
+                               ev.type == NSEventTypeLeftMouseDragged || ev.type == NSEventTypeRightMouseDragged ||
+                               ev.type == NSEventTypeMouseMoved || ev.type == NSEventTypeScrollWheel;
+          const bool inScene = [ev window] == window && NSPointInRect(loc, view.bounds);
+          if (isMouse && !inScene && pressedBtnId < 0 && !draggingCamera && !aimingSlingshot) {
+            if (hoverBtnId >= 0) { hoverBtnId = -1; uiDirty = true; }
+            [NSApp sendEvent:ev];
+            continue;
+          }
+          if (isPress && ![window isKeyWindow]) {
+            [NSApp activateIgnoringOtherApps:YES];
+            [window makeKeyAndOrderFront:nil];
+          }
 
           switch (ev.type) {
             case NSEventTypeLeftMouseDown: {
@@ -746,6 +773,16 @@ int main(int argc, char** argv) {
           }
         }
 
+        if (!running || windowClosed) break;
+        if (isHidden()) { // Minimised or hidden: draw nothing and let time stand still
+          pressedBtnId = hoverBtnId = -1;
+          draggingCamera = aimingSlingshot = false;
+          uiDirty = true;
+          tPrev = tFpsStart = std::chrono::steady_clock::now();
+          fpsFrames = 0;
+          continue;
+        }
+
         int curW = std::max(320, static_cast<int>(view.bounds.size.width));
         int curH = std::max(240, static_cast<int>(view.bounds.size.height));
         ensureTargets(curW, curH, useRetina ? static_cast<float>([window backingScaleFactor]) : 1.0f);
@@ -770,28 +807,8 @@ int main(int argc, char** argv) {
             uiDirty = true;
           }
 
-          if (!bodies.empty()) {
-            double hx = bodies[0].px, hy = bodies[0].py, hz = bodies[0].pz;
-            for (size_t i = 1; i < bodies.size(); ++i) {
-              auto& b = bodies[i];
-              double rx = b.px - hx, ry = b.py - hy, rz = b.pz - hz;
-              double r = std::sqrt(rx*rx + ry*ry + rz*rz), ang = std::atan2(ry, rx);
-              if (b.prevAngle < 10.0 && simTime - b.lastPluckTime > 0.18) {
-                static const double spokes[4] = {-1.5707963, 0.0, 1.5707963, 3.1415926};
-                for (double sp : spokes) {
-                  double d0 = std::atan2(std::sin(b.prevAngle - sp), std::cos(b.prevAngle - sp));
-                  double d1 = std::atan2(std::sin(ang - sp), std::cos(ang - sp));
-                  if (((d0 < 0 && d1 >= 0) || (d0 > 0 && d1 <= 0)) && std::abs(d1 - d0) < 1.2) {
-                    synth.triggerPluck(mapOrbitToKeplerHz(r, b.voiceOffset),
-                                       std::clamp(static_cast<float>(rx / 280.0), -0.75f, 0.75f), 0.75f);
-                    b.lastPluckTime = simTime; b.pulseGlow = 1.4f; break;
-                  }
-                }
-              }
-              b.prevAngle = ang;
-              b.pulseGlow = std::max(0.0f, b.pulseGlow - rawDt * 1.8f);
-            }
-          }
+          updateOrbitChimes(bodies, simTime, rawDt,
+                            [&](float hz, float pan, float velocity) { synth.triggerPluck(hz, pan, velocity); });
           for (auto& b : bodies) {
             b.trail.push_back({(float)b.px, (float)b.py, (float)b.pz});
             if (b.trail.size() > 200) b.trail.pop_front();
@@ -1251,6 +1268,7 @@ int main(int argc, char** argv) {
       }
     }
 
+    [[NSNotificationCenter defaultCenter] removeObserver:closeObserver];
     finishLastFrame();
     synth.stop();
   }

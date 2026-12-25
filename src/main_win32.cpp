@@ -13,6 +13,7 @@
 #include <windowsx.h>
 #include <GL/gl.h>
 
+#include "app_options.hpp"
 #include "bitmap_hud.hpp"
 #include "glsl_blackwell_shaders.hpp"
 #include "harmonices_import.hpp"
@@ -311,6 +312,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
+  CommonOptions options;
+  for (int i = 1; i < __argc; ++i) parseCommonOption(__argc, __argv, i, options);
+
   int winW = 1560, winH = 920;
   WNDCLASSA wc{};
   wc.style = CS_OWNDC;
@@ -474,8 +478,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
   synth.start();
 
   std::vector<BlackwellPreset> presets = buildBlackwellPresets();
-  int presetIdx = 0;
-  uint32_t activeParticles = 1048576;
+  if (!options.importArg.empty()) {
+    BlackwellPreset imported;
+    std::string error;
+    if (importHarmonicesUniverse(options.importArg, imported, &error)) presets.insert(presets.begin(), imported);
+    else MessageBoxA(hwnd, ("--import failed: " + error + ". Starting with the built-in worlds.").c_str(), "Import", MB_ICONWARNING);
+  }
+  int presetIdx = std::clamp(options.presetOneBased - 1, 0, static_cast<int>(presets.size()) - 1);
+  uint32_t activeParticles = options.particles;
   std::vector<MassiveBody> bodies;
   std::vector<SupernovaRing> blastRings;
   static const float kPalette[6][3] = {
@@ -533,7 +543,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
 
   seedParticlesForPreset(presets[presetIdx]);
 
-  float camYaw = -0.52f, camPitch = 0.20f, camDist = 610.0f, simSpeedMul = 1.0f;
+  float camYaw = -0.52f, simSpeedMul = 1.0f;
+  float camPitch = presets[presetIdx].kerrShowcase ? 0.20f : 0.44f;
+  float camDist = presets[presetIdx].dualGalaxyCollision ? 740.0f : 610.0f;
   bool autoSpin = true, paused = false, showGrid = true, showBloom = true, showHud = true;
   bool enableSelfGravity = true, enableSphShocks = true;
   int kerrMode = 2, hoverBtnId = -1, pressedBtnId = -1, rogueCounter = 1, lastMX = 0, lastMY = 0;
@@ -712,6 +724,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
         detonateSupernovaAt(mergedPos, false);
         uiDirty = true;
       }
+      updateOrbitChimes(bodies, simTime, rawDt,
+                        [&](float hz, float pan, float velocity) { synth.triggerPluck(hz, pan, velocity); });
       for (auto& b : bodies) { b.trail.push_back({(float)b.px, (float)b.py, (float)b.pz}); if (b.trail.size() > 200) b.trail.pop_front(); }
     }
 
@@ -724,7 +738,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
       float bt = b.isBlackHole ? 1.f : (b.isPulsar ? 2.f : (b.kind == 0 ? 0.f : 3.f));
       size_t base = static_cast<size_t>(i)*16;
       bodyUpload[base+0]=(float)b.px; bodyUpload[base+1]=(float)b.py; bodyUpload[base+2]=(float)b.pz; bodyUpload[base+3]=(float)b.mass;
-      bodyUpload[base+4]=col[0]; bodyUpload[base+5]=col[1]; bodyUpload[base+6]=col[2]; bodyUpload[base+7]=b.radius;
+      bodyUpload[base+4]=col[0]*(1+b.pulseGlow*0.8f); bodyUpload[base+5]=col[1]*(1+b.pulseGlow*0.8f);
+      bodyUpload[base+6]=col[2]*(1+b.pulseGlow*0.8f); bodyUpload[base+7]=b.radius;
       bodyUpload[base+8]=(float)b.vx; bodyUpload[base+9]=(float)b.vy; bodyUpload[base+10]=(float)b.vz; bodyUpload[base+11]=bt;
       bodyUpload[base+12]=b.spinAxis.x; bodyUpload[base+13]=b.spinAxis.y; bodyUpload[base+14]=b.spinAxis.z; bodyUpload[base+15]=b.kerrSpin;
     }

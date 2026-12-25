@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <sstream>
@@ -517,87 +518,106 @@ inline std::string base64UrlDecode(const std::string& input) {
   return out;
 }
 
-inline bool importHarmonicesUniverse(const std::string& arg, BlackwellPreset& outPreset) {
+// Loads a universe from a file, a harmonices.app link, or JSON text. The input is untrusted: anything over the
+// limits below, any number that is not finite, or a body list that is cut off rejects the whole import.
+// On failure returns false and, if error is given, says why.
+inline bool importHarmonicesUniverse(const std::string& arg, BlackwellPreset& outPreset, std::string* error = nullptr) {
+  constexpr size_t kMaxBytes = 1000000;
+  constexpr size_t kMaxImportBodies = 63; // One of the 64 drawn bodies stays free for a flung object
+  constexpr double kMaxPosition = 100000.0, kMaxVelocity = 10000.0;
+  auto fail = [&](const std::string& why) {
+    if (error) *error = why;
+    return false;
+  };
+
   std::string jsonText;
-  std::ifstream f(arg);
-  if (f.good()) {
-    std::stringstream ss;
-    ss << f.rdbuf();
-    jsonText = ss.str();
+  auto firstChar = arg.find_first_not_of(" \t\r\n");
+  if (firstChar != std::string::npos && arg[firstChar] == '{') {
+    jsonText = arg;
+  } else if (std::ifstream f(arg, std::ios::binary); f.good()) {
+    jsonText.resize(kMaxBytes + 1);
+    f.read(jsonText.data(), static_cast<std::streamsize>(jsonText.size()));
+    jsonText.resize(static_cast<size_t>(f.gcount()));
   } else {
     auto pos = arg.find("u=");
     std::string token = (pos != std::string::npos) ? arg.substr(pos + 2) : arg;
-    auto amp = token.find('&');
-    if (amp != std::string::npos) token = token.substr(0, amp);
-    if (!token.empty() && token.front() == '{') jsonText = token;
-    else jsonText = base64UrlDecode(token);
+    token = token.substr(0, token.find('&'));
+    jsonText = (!token.empty() && token.front() == '{') ? token : base64UrlDecode(token);
   }
+  if (jsonText.size() > kMaxBytes) return fail("the universe is larger than 1 MB");
 
   auto bKey = jsonText.find("\"b\"");
-  if (bKey == std::string::npos) return false;
-  auto outerOpen = jsonText.find('[', bKey);
-  if (outerOpen == std::string::npos) return false;
+  auto outerOpen = (bKey == std::string::npos) ? std::string::npos : jsonText.find('[', bKey);
+  if (outerOpen == std::string::npos) return fail("no file, link or JSON with a list of bodies was found");
 
   std::vector<MassiveBody> bodies;
   size_t cur = outerOpen + 1;
-  while (cur < jsonText.size()) {
-    while (cur < jsonText.size() && (jsonText[cur] == ' ' || jsonText[cur] == '\n' || jsonText[cur] == '\r' || jsonText[cur] == '\t' || jsonText[cur] == ','))
-      ++cur;
-    if (cur >= jsonText.size() || jsonText[cur] == ']') break;
-    if (jsonText[cur] != '[') break;
-    size_t tupEnd = jsonText.find(']', cur + 1);
-    if (tupEnd == std::string::npos) break;
-    std::string tup = jsonText.substr(cur + 1, tupEnd - cur - 1);
-    cur = tupEnd + 1;
+  while (true) {
+    cur = jsonText.find_first_not_of(" \n\r\t,", cur);
+    if (cur == std::string::npos) return fail("the list of bodies is cut off");
+    if (jsonText[cur] == ']') break;
+    if (jsonText[cur] != '[') return fail("the list of bodies is malformed");
 
-    // Tuple format: ["Name", kind (0..4 or "star"/...), mass, radius, x, y, vx, vy, colorIndex, voiceOffset, optional z, optional vz]
-    size_t q1 = tup.find('"');
-    size_t q2 = (q1 != std::string::npos) ? tup.find('"', q1 + 1) : std::string::npos;
-    if (q1 == std::string::npos || q2 == std::string::npos) continue;
-    std::string name = tup.substr(q1 + 1, q2 - q1 - 1);
-    std::string rest = tup.substr(q2 + 1);
-
-    int explicitKind = -1;
-    size_t kq1 = rest.find('"');
-    if (kq1 != std::string::npos) {
-      size_t kq2 = rest.find('"', kq1 + 1);
-      if (kq2 != std::string::npos) {
-        std::string ks = rest.substr(kq1 + 1, kq2 - kq1 - 1);
-        if (ks == "star") explicitKind = 0;
-        else if (ks == "giant") explicitKind = 1;
-        else if (ks == "moon") explicitKind = 3;
-        else if (ks == "comet") explicitKind = 4;
-        else explicitKind = 2;
-        rest = rest.substr(kq2 + 1);
-      }
+    // Split the body into fields. Commas and brackets inside quotes belong to the text.
+    std::vector<std::string> fields(1);
+    bool quoted = false, closed = false;
+    for (++cur; cur < jsonText.size() && !closed; ++cur) {
+      char c = jsonText[cur];
+      if (c == '"') quoted = !quoted;
+      if (!quoted && c == ']') closed = true;
+      else if (!quoted && c == ',') fields.emplace_back();
+      else fields.back().push_back(c);
     }
+    if (!closed) return fail("the list of bodies is cut off");
 
-    for (char& ch : rest) if (ch == ',') ch = ' ';
-    std::stringstream rss(rest);
-    std::vector<double> nums;
-    double v = 0;
-    while (rss >> v) nums.push_back(v);
-    size_t minNums = (explicitKind >= 0) ? 8 : 9;
-    if (nums.size() < minNums) continue;
-
-    size_t o = (explicitKind >= 0) ? 0 : 1;
+    // Body format: ["Name", kind (0..4 or "star"/...), mass, radius, x, y, vx, vy, colorIndex, voiceOffset, optional z, optional vz]
+    auto unquote = [](const std::string& text, std::string& out) {
+      size_t q1 = text.find('"'), q2 = text.rfind('"');
+      if (q1 == std::string::npos || q2 == q1) return false;
+      out = text.substr(q1 + 1, q2 - q1 - 1);
+      return true;
+    };
     MassiveBody mb;
-    mb.name = name;
-    mb.kind = (explicitKind >= 0) ? explicitKind : std::clamp(static_cast<int>(nums[0]), 0, 4);
-    mb.mass = std::clamp(nums[o + 0], 0.01, 60000.0);
-    mb.radius = std::clamp(static_cast<float>(nums[o + 1]), 2.5f, 28.0f);
-    mb.px = nums[o + 2];
-    mb.py = nums[o + 3];
-    mb.vx = nums[o + 4];
-    mb.vy = nums[o + 5];
-    mb.colorIndex = std::clamp(static_cast<int>(nums[o + 6]), 0, 5);
-    mb.voiceOffset = std::clamp(static_cast<int>(nums[o + 7]), -24, 24);
-    mb.pz = nums.size() >= (o + 9) ? nums[o + 8] : 0.0;
-    mb.vz = nums.size() >= (o + 10) ? nums[o + 9] : 0.0;
+    if (fields.size() < 10 || !unquote(fields[0], mb.name)) continue;
+
+    double nums[11] = {}; // kind, mass, radius, x, y, vx, vy, color, voice, z, vz
+    bool complete = true;
+    std::string kindName;
+    const bool namedKind = unquote(fields[1], kindName);
+    if (namedKind) nums[0] = kindName == "star" ? 0 : kindName == "giant" ? 1 : kindName == "moon" ? 3 : kindName == "comet" ? 4 : 2;
+    for (size_t k = namedKind ? 1 : 0; k < 11 && k + 1 < fields.size(); ++k) {
+      const char* text = fields[k + 1].c_str();
+      char* end = nullptr;
+      double value = std::strtod(text, &end);
+      if (end == text) {
+        if (k < 9) complete = false; // z and vz are optional and stay 0
+        continue;
+      }
+      if (!std::isfinite(value)) return fail("a body has a number that is too large or not a number");
+      nums[k] = value;
+    }
+    if (!complete) continue;
+    if (std::max({std::abs(nums[3]), std::abs(nums[4]), std::abs(nums[9])}) > kMaxPosition)
+      return fail("a body is more than 100,000 units from the centre");
+    if (std::max({std::abs(nums[5]), std::abs(nums[6]), std::abs(nums[10])}) > kMaxVelocity)
+      return fail("a body is faster than 10,000 units");
+    if (bodies.size() == kMaxImportBodies) return fail("the universe has more than 63 bodies");
+
+    mb.kind = static_cast<int>(std::clamp(nums[0], 0.0, 4.0));
+    mb.mass = std::clamp(nums[1], 0.01, 60000.0);
+    mb.radius = static_cast<float>(std::clamp(nums[2], 2.5, 28.0));
+    mb.px = nums[3];
+    mb.py = nums[4];
+    mb.vx = nums[5];
+    mb.vy = nums[6];
+    mb.colorIndex = static_cast<int>(std::clamp(nums[7], 0.0, 5.0));
+    mb.voiceOffset = static_cast<int>(std::clamp(nums[8], -24.0, 24.0));
+    mb.pz = nums[9];
+    mb.vz = nums[10];
     bodies.push_back(mb);
   }
 
-  if (bodies.empty()) return false;
+  if (bodies.empty()) return fail("no usable bodies were found");
   zeroBarycenter3D(bodies);
   outPreset.id = "imported_harmonices";
   outPreset.title = "Imported HARMONICES Universe";
@@ -622,4 +642,32 @@ inline float mapOrbitToKeplerHz(double rHub, int voiceOffset) {
   int deg = ((rawStep % 7) + 7) % 7;
   double freq = 146.832 * std::pow(2.0, oct) * ratios[deg];
   return static_cast<float>(std::clamp(freq, 65.0, 1760.0));
+}
+
+// Plays a chime whenever a body crosses one of the four meridian spokes around body 0, and fades each body's
+// glow. Calls pluck(freqHz, pan, velocity) per chime. Call once per frame after merges, not while paused.
+template <class Pluck>
+void updateOrbitChimes(std::vector<MassiveBody>& bodies, double simTime, float wallDt, Pluck&& pluck) {
+  for (auto& b : bodies) b.pulseGlow = std::max(0.0f, b.pulseGlow - wallDt * 1.8f);
+  for (size_t i = 1; i < bodies.size(); ++i) {
+    MassiveBody& b = bodies[i];
+    double rx = b.px - bodies[0].px, ry = b.py - bodies[0].py, rz = b.pz - bodies[0].pz;
+    double ang = std::atan2(ry, rx);
+    if (b.prevAngle < 10.0 && simTime - b.lastPluckTime > 0.18) {
+      static const double spokes[4] = {-1.5707963, 0.0, 1.5707963, 3.1415926};
+      for (double sp : spokes) {
+        double d0 = std::atan2(std::sin(b.prevAngle - sp), std::cos(b.prevAngle - sp));
+        double d1 = std::atan2(std::sin(ang - sp), std::cos(ang - sp));
+        if (((d0 < 0 && d1 >= 0) || (d0 > 0 && d1 <= 0)) && std::abs(d1 - d0) < 1.2) {
+          double r = std::sqrt(rx * rx + ry * ry + rz * rz);
+          pluck(mapOrbitToKeplerHz(r, b.voiceOffset), std::clamp(static_cast<float>(rx / 280.0), -0.75f, 0.75f),
+                std::clamp(static_cast<float>(std::sqrt(b.vx * b.vx + b.vy * b.vy) / 18.0), 0.2f, 1.0f));
+          b.lastPluckTime = simTime;
+          b.pulseGlow = 1.4f;
+          break;
+        }
+      }
+    }
+    b.prevAngle = ang;
+  }
 }
