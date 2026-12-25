@@ -27,6 +27,8 @@ open dist/BlackwellCosmos.app
 ```
 *(When sharing an unsigned `.dmg` with another Mac user, have them run `xattr -cr /Applications/BlackwellCosmos.app` before first launch. **Right-Click → Open** also works on macOS 14 and earlier.)*
 
+On Retina displays, particles, bodies and trails render at full resolution; the ray-traced background stays at one pixel per point to keep it fast. Options for the app binary (`BlackwellCosmos.app/Contents/MacOS/BlackwellCosmos`): `--no-retina` turns full resolution off, and `--check-shaders` compiles every GPU pipeline and exits.
+
 ### 2. Linux (`x86_64` — NVIDIA RTX / AMD / Intel)
 ```bash
 # Quick local build & launch:

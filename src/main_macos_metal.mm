@@ -285,6 +285,7 @@ int main(int argc, char** argv) {
                      [fnName UTF8String], [[pErr localizedDescription] UTF8String]);
         std::exit(1);
       }
+      ++pipelineCount;
       return pso;
     };
 
@@ -321,9 +322,11 @@ int main(int argc, char** argv) {
       NSError* rErr = nil;
       id<MTLRenderPipelineState> rpso = [device newRenderPipelineStateWithDescriptor:rd error:&rErr];
       if (!rpso) {
-        std::fprintf(stderr, "Metal render pipeline error: %s\n", [[rErr localizedDescription] UTF8String]);
+        std::fprintf(stderr, "Metal render pipeline error [%s + %s]: %s\n",
+                     [vs UTF8String], [fs UTF8String], [[rErr localizedDescription] UTF8String]);
         std::exit(1);
       }
+      ++pipelineCount;
       return rpso;
     };
 
